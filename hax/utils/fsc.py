@@ -212,12 +212,18 @@ def guinier_envelope(grid_size, sr, b_factor, resolution):
     return np.exp(-0.25 * b_factor * (freq_inv_A ** 2)).astype(np.float32)
 
 
-def fsc_noise_floor(fsc_3d):
-    """Residual high-frequency FSC floor (90th percentile in 0.45-0.50 cycles/voxel, clipped to 0.04-0.25)."""
+def fsc_noise_floor(fsc_3d, sr=None, resolution=None):
+    """Residual high-frequency FSC floor strictly above global resolution, clipped to 0.04-0.25."""
     fsc_3d = np.asarray(fsc_3d)
     freq_z, freq_y, freq_x = (np.asarray(f) for f in _rfft_freq_grids(fsc_3d.shape[0]))
     freq_rad = np.broadcast_to(np.sqrt(freq_z ** 2 + freq_y ** 2 + freq_x ** 2), fsc_3d.shape)
-    return float(np.clip(np.percentile(fsc_3d[(freq_rad >= 0.45) & (freq_rad <= 0.50)], 90.0), 0.04, 0.25))
+    min_freq = 0.45
+    if sr is not None and resolution is not None and np.isfinite(resolution) and resolution > 0.0:
+        min_freq = max(min_freq, 1.15 * float(sr) / float(resolution))
+    tail = fsc_3d[(freq_rad >= min_freq) & (freq_rad <= 0.50)]
+    if tail.size < 32:
+        return 0.04
+    return float(np.clip(np.percentile(tail, 90.0), 0.04, 0.25))
 
 
 def save_fourier_3dfsc(fourier_weight, output_path="3dfsc.mrc"):
@@ -231,9 +237,9 @@ def save_fourier_3dfsc(fourier_weight, output_path="3dfsc.mrc"):
     ImageHandler().write(np.fft.fftshift(full).astype(np.float32), output_path, overwrite=True)
 
 
-def _compute_missing_cone_geometry(grid_size, sr, shell_np, flat_shell, mult_np, gate, taper_1d, best_res_A,
-                                   amp_low_res_A=10.0):
-    """Detect missing-cone axes (u, v1, v2) and precompute active indices for null-space recovery."""
+def _compute_missing_cone_geometry(grid_size, sr, shell_np, flat_shell, mult_np, gate, taper_1d,
+                                   best_res_A, detect_low_res_A=10.0, wilson_res_A=4.5):
+    """Detect missing-cone axis and precompute null-space masks (anisotropy-agnostic DM + d <= 4.5 A Wilson band)."""
     n_shells = grid_size // 2 + 1
     shells = np.arange(n_shells)
     shell_sum = lambda arr: np.bincount(flat_shell, weights=arr.ravel(), minlength=n_shells + 1)[:n_shells]
@@ -245,74 +251,60 @@ def _compute_missing_cone_geometry(grid_size, sr, shell_np, flat_shell, mult_np,
     safe_rad = np.where(freq_rad > 0.0, freq_rad, 1.0)
     unit_k = (freq_z / safe_rad, freq_y / safe_rad, freq_x / safe_rad)
 
-    # 1. Amplitude band: starts at Guinier low_res (10 A) so loss_amp closes the full B_iso gap
-    amp_low_res_A = float(amp_low_res_A)
-    amp_low_shell = max(3, int(round((grid_size * sr) / amp_low_res_A)))
-    amp_bandpass_1d = _cosine_ramp(shells, amp_low_shell - 1.0, amp_low_shell + 1.0) * taper_1d
-    amp_bandpass_3d = np.append(amp_bandpass_1d, 0.0)[shell_np]
+    # 1. Missing-cone axis detection over medium-to-high frequencies (<= 10 A up to best_res_A)
+    detect_low_shell = max(3, int(round((grid_size * sr) / float(detect_low_res_A))))
+    detect_bp_1d = _cosine_ramp(shells, detect_low_shell - 1.0, detect_low_shell + 1.0) * taper_1d
+    detect_bp_3d = np.append(detect_bp_1d, 0.0)[shell_np]
 
-    # 2. Phase/derivative band: starts at 6-9 A so Sliced Wasserstein never distorts global shape (>7 A)
-    phase_low_res_A = float(min(np.clip(2.0 * best_res_A, 6.0, 9.0), amp_low_res_A))
-    phase_low_shell = max(amp_low_shell, int(round((grid_size * sr) / phase_low_res_A)))
-    phase_bandpass_1d = _cosine_ramp(shells, phase_low_shell - 1.0, phase_low_shell + 1.0) * taper_1d
-    phase_bandpass_3d = np.append(phase_bandpass_1d, 0.0)[shell_np]
-
-    # Weights & active indices for loss_amp (amplitude band, <= 10 A)
-    measured_weights = mult_np * gate * amp_bandpass_3d
-    missing_weights = mult_np * (1.0 - gate) * amp_bandpass_3d
-
-    # Missing-cone axis detection over the high-resolution phase band (cleanest cone geometry)
-    missing_phase_w = mult_np * (1.0 - gate) * phase_bandpass_3d
-    missing_fraction = float(np.sum(missing_phase_w) / max(np.sum(mult_np * phase_bandpass_3d), 1.0))
+    missing_detect_w = mult_np * (1.0 - gate) * detect_bp_3d
+    missing_fraction = float(np.sum(missing_detect_w) / max(np.sum(mult_np * detect_bp_3d), 1.0))
 
     cov = np.zeros((3, 3), dtype=np.float64)
-    cov_norm = max(float(np.sum(missing_phase_w)), 1e-12)
+    cov_norm = max(float(np.sum(missing_detect_w)), 1e-12)
     for row in range(3):
         for col in range(row, 3):
-            cov[row, col] = cov[col, row] = float(np.sum(missing_phase_w * unit_k[row] * unit_k[col])) / cov_norm
+            cov[row, col] = cov[col, row] = float(np.sum(missing_detect_w * unit_k[row] * unit_k[col])) / cov_norm
     _, eigvecs = np.linalg.eigh(cov)
     missing_axis_zyx, ref_axis_1_zyx, ref_axis_2_zyx = eigvecs[:, 2], eigvecs[:, 1], eigvecs[:, 0]
 
     def _mean_gate_along(axis):
         cone = np.abs(unit_k[0] * axis[0] + unit_k[1] * axis[1] + unit_k[2] * axis[2]) >= 0.85
-        axis_w = mult_np * phase_bandpass_3d * cone
+        axis_w = mult_np * detect_bp_3d * cone
         return float(np.sum(axis_w * gate) / max(np.sum(axis_w), 1e-12))
 
     gate_missing = _mean_gate_along(missing_axis_zyx)
     gate_ref_1 = _mean_gate_along(ref_axis_1_zyx)
     gate_ref_2 = _mean_gate_along(ref_axis_2_zyx)
+    gate_ref = 0.5 * (gate_ref_1 + gate_ref_2) if gate_ref_1 >= 0.75 * gate_ref_2 else gate_ref_2
 
-    ref_weight_1 = 0.5 if gate_ref_1 >= 0.75 * gate_ref_2 else 0.0
-    ref_weight_2 = 1.0 - ref_weight_1
+    is_active = bool((missing_fraction >= 0.05) and (gate_ref_2 > 0.25) and (gate_missing < 0.75 * gate_ref_2))
 
+    # 2. Wilson-regime Fourier amplitude isotropy band: strictly d <= 4.5 A (zero secondary-structure anisotropy)
+    wilson_res_A = float(wilson_res_A)
+    wilson_low_shell = max(3, int(round((grid_size * sr) / wilson_res_A)))
+    wilson_bp_1d = _cosine_ramp(shells, wilson_low_shell - 1.0, wilson_low_shell + 1.0) * taper_1d
+    wilson_bp_3d = np.append(wilson_bp_1d, 0.0)[shell_np]
+
+    measured_weights = mult_np * gate * wilson_bp_3d
+    missing_weights = mult_np * (1.0 - gate) * wilson_bp_3d
     measured_count = shell_sum(measured_weights)
     missing_count = shell_sum(missing_weights)
     valid_shells = ((measured_count >= 16.0) & (missing_count >= 16.0)).astype(np.float32)
-    is_active = bool(
-        (missing_fraction >= 0.05)
-        and (gate_ref_2 > 0.25)
-        and (gate_missing < 0.75 * gate_ref_2)
-        and (np.sum(valid_shells) >= 2)
-    )
 
-    active_mask = (amp_bandpass_3d > 0.0) & (np.append(valid_shells, 0.0)[shell_np] > 0.0)
+    wilson_active = bool(is_active and (best_res_A < wilson_res_A) and (np.sum(valid_shells) >= 2))
+    active_mask = (wilson_bp_3d > 0.0) & (np.append(valid_shells, 0.0)[shell_np] > 0.0)
     active_idx = np.flatnonzero(active_mask.ravel()).astype(np.int32)
 
     return {
         "active": is_active,
+        "wilson_active": wilson_active,
+        "wilson_res_A": wilson_res_A,
         "missing_fraction": missing_fraction,
-        "amp_low_res_A": amp_low_res_A,
-        "low_res_A": phase_low_res_A,
         "gate_missing": gate_missing,
-        "gate_ref": ref_weight_1 * gate_ref_1 + ref_weight_2 * gate_ref_2,
+        "gate_ref": gate_ref,
         "missing_axis_zyx": missing_axis_zyx.astype(np.float32),
-        "ref_axis_1_zyx": ref_axis_1_zyx.astype(np.float32),
-        "ref_axis_2_zyx": ref_axis_2_zyx.astype(np.float32),
-        "ref_weight_1": float(ref_weight_1),
-        "ref_weight_2": float(ref_weight_2),
         "gate": jnp.asarray(gate, dtype=jnp.float32),
         "taper": jnp.asarray(np.append(taper_1d, 0.0)[shell_np], dtype=jnp.float32),
-        "bandpass": jnp.asarray(phase_bandpass_3d, dtype=jnp.float32),
         "active_idx": jnp.asarray(active_idx, dtype=jnp.int32),
         "active_shell": jnp.asarray(flat_shell[active_idx], dtype=jnp.int32),
         "measured_weights": jnp.asarray(measured_weights.ravel()[active_idx], dtype=jnp.float32),
@@ -352,8 +344,15 @@ def _compute_deconv_weights(ft1, ft2, wiener_c2_3d, fsc_spherical, shell_idx, mu
     below_best = np.nonzero((shells >= 3) & (resolved_frac < 0.10))[0]
     best_shell = max(int(below_best[0]) - 1 if below_best.size else n_shells - 1, global_shell)
 
+    # Tail shell (C >= 0.35 <=> FSC_nf >= 0.065): preserves weak coherent XY phases for 0.143 map-to-model
+    tail_frac = shell_sum(mult_np * (confidence >= 0.35)) / np.maximum(shell_sum(mult_np), 1.0)
+    below_tail = np.nonzero((shells >= 3) & (tail_frac < 0.10))[0]
+    tail_shell = max(int(below_tail[0]) - 1 if below_tail.size else n_shells - 1, best_shell)
+
     res_A = float(grid_size * sr / global_shell)
     best_res_A = float(grid_size * sr / best_shell)
+    tail_res_A = float(grid_size * sr / tail_shell)
+
     guinier_lo_A = float(low_res) if low_res is not None else min(max(2.0 * best_res_A, 6.0), (grid_size * sr) / 3.0)
 
     # 2. Uncapped directional blur envelope E_raw (or isotropic if bfactor is explicitly given)
@@ -368,8 +367,9 @@ def _compute_deconv_weights(ft1, ft2, wiener_c2_3d, fsc_spherical, shell_idx, mu
 
     # 3. Directional missing-cone gate and radial resolution taper
     gate = _cosine_ramp(confidence, 0.25, 0.5)
-    taper_1d = 1.0 - _cosine_ramp(shells, best_shell, best_shell + max(2, int(round(0.1 * best_shell))))
+    taper_1d = 1.0 - _cosine_ramp(shells, tail_shell, tail_shell + max(2, int(round(0.1 * tail_shell))))
     taper = np.append(taper_1d, 0.0)[shell_np]
+    taper_mc_1d = 1.0 - _cosine_ramp(shells, best_shell, best_shell + max(2, int(round(0.1 * best_shell))))
 
     # 4. Fit-gain cap on 1/E: automatic from 1/E at the shell where MMSE Wiener gain (C^2 / E) peaks
     inv_env = 1.0 / np.maximum(envelope_raw, 1e-12)
@@ -386,8 +386,10 @@ def _compute_deconv_weights(ft1, ft2, wiener_c2_3d, fsc_spherical, shell_idx, mu
     envelope_fit[0, 0, 0] = 1.0
 
     # 5. Effective deconvolution gain and optional output-gain decoupling (F = E_out / E_fit <= 1)
-    confidence_exp = 2.0 - float(np.clip(power_boost, 0.0, 1.5))
-    gain_fit = (gate * (confidence ** confidence_exp) / np.maximum(envelope_fit, 1e-12)) * taper
+    alpha = float(np.clip(power_boost, 0.0, 1.5))
+    confidence_exp = 2.0 - alpha
+    boost = np.maximum(confidence, 0.5) ** (-alpha)
+    gain_fit = (gate * confidence_sq * boost / np.maximum(envelope_fit, 1e-12)) * taper
     gain_fit[0, 0, 0] = 1.0
 
     target_max_gain = 1e6 if output_gain <= 0 else float(output_gain)
@@ -422,8 +424,8 @@ def _compute_deconv_weights(ft1, ft2, wiener_c2_3d, fsc_spherical, shell_idx, mu
 
     # 7. Missing-cone null-space geometry (auto-disabled on isotropic maps)
     missing_cone = _compute_missing_cone_geometry(
-        grid_size, sr, shell_np, flat_shell, mult_np, gate, taper_1d, best_res_A,
-        amp_low_res_A=guinier_lo_A,
+        grid_size, sr, shell_np, flat_shell, mult_np, gate, taper_mc_1d, best_res_A,
+        detect_low_res_A=guinier_lo_A, wilson_res_A=4.5,
     )
 
     return {
@@ -581,7 +583,7 @@ def compute_fsc_weight(half1, half2, mask=None, mode="fsc_ref", directional=True
         fsc_3d = np.clip(np.asarray(signed_curves[shell_idx]), 0.0, 1.0)
 
     resolution = fsc_resolution(fsc_corrected_spherical, sr, grid_size)
-    noise_floor = fsc_noise_floor(fsc_3d)
+    noise_floor = fsc_noise_floor(fsc_3d, sr=sr, resolution=resolution)
     floor_hi = min(max(1.5 * noise_floor, 0.06), 0.13)
     fsc_denoised = fsc_3d * _cosine_ramp(fsc_3d, 0.4 * floor_hi, floor_hi)
     wiener_c2 = (2.0 * fsc_denoised / (1.0 + fsc_denoised)).astype(np.float32)

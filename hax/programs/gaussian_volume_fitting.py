@@ -427,7 +427,7 @@ class FastVariableBlur3D(nnx.Module):
         recon_ft = rfftn3_batched(acc) * self._base_ft
         return recon_ft if return_ft else jnp.fft.irfftn(recon_ft, s=(self.d, self.h, self.w))
 
-def __call__(self, x: jax.Array, sigma: float, no_ringing=False, return_ft=False) -> jax.Array:
+    def __call__(self, x: jax.Array, sigma: float, no_ringing=False, return_ft=False) -> jax.Array:
         if not no_ringing:
             mask = jnp.exp(-2.0 * jnp.pi ** 2 * sigma ** 2 * self.f_sq)
         else:

@@ -61,49 +61,47 @@ def sigma_summary(sigmas):
     return f"{np.percentile(arr, 5):.2f}/{np.median(arr):.2f}/{np.percentile(arr, 95):.2f}"
 
 
-def _missing_cone_loss(recon_ft, mc, n_shells, vol_shape):
-    """Orthogonal amplitude (shell log-power) + phase/edge (scale-free 1D Wasserstein) prior in the null space."""
+def _missing_cone_loss(recon_ft, mask, mc, vol_shape, use_wilson=False, n_shells=1, solv_tau=0.40):
+    """Anisotropy-agnostic null-space density modification (C2 Welsch) + optional Wilson-regime (d <= 4.5 A) isotropy."""
     ft_band = recon_ft * mc["taper"]
     ft_null = jax.lax.stop_gradient(ft_band * mc["gate"]) + ft_band * (1.0 - mc["gate"])
 
-    # 1. Per-shell log-power isotropy (matches missing-cone amplitude to well-measured reference; fixes B_iso)
-    ft_active = ft_null.ravel()[mc["active_idx"]]
-    power_active = ft_active.real ** 2 + ft_active.imag ** 2
-    power_measured = jax.lax.stop_gradient(
-        jax.ops.segment_sum(mc["measured_weights"] * power_active, mc["active_shell"], num_segments=n_shells)
-        / jnp.maximum(mc["measured_count"], 1.0)
-    )
-    power_missing = (
-        jax.ops.segment_sum(mc["missing_weights"] * power_active, mc["active_shell"], num_segments=n_shells)
-        / jnp.maximum(mc["missing_count"], 1.0)
-    )
-    eps = 1e-4 * power_measured + 1e-12
-    loss_amp = jnp.sum(mc["valid_shells"] * (jnp.log(power_missing + eps) - jnp.log(power_measured + eps)) ** 2) / mc["n_valid_shells"]
+    # 1. Real-space density modification on vol_null (zero >4.5 A isotropy assumption; single irfftn)
+    vol_null = jnp.fft.irfftn(ft_null, s=vol_shape)
+    active_voxels = jnp.maximum(1.0, jnp.sum(mask))
+    pos_in_mask = nnx.relu(vol_null) * mask
+    pos_rms = jax.lax.stop_gradient(jnp.sqrt(jnp.sum(pos_in_mask ** 2) / active_voxels + 1e-12))
+    norm_vol = vol_null / pos_rms
 
-    # 2. Scale-free 1D Sliced Wasserstein on bandpass directional derivatives (fixes phases/streaking)
-    proj_k = lambda axis: mc["freq_z"] * axis[0] + mc["freq_y"] * axis[1] + mc["freq_x"] * axis[2]
-    deriv_band = jnp.complex64(1j) * mc["bandpass"]
+    two_tau_sq = 2.0 * (solv_tau ** 2)
+    # Band-limited non-negativity over the full box (clears missing-cone negative fringes inside & outside mask)
+    loss_neg = jnp.sum((nnx.relu(-norm_vol) ** 2) / two_tau_sq) / active_voxels
+    # Saturated internal solvent flattening inside mask (sweeps low-density Z-streaks; vanishes on protein backbone)
+    pos_norm = nnx.relu(norm_vol)
+    loss_solv = jnp.sum(mask * (1.0 - jnp.exp(-(pos_norm ** 2) / two_tau_sq))) / active_voxels
+    loss_dm = loss_neg + loss_solv
 
-    ft_deriv_missing = deriv_band * proj_k(mc["missing_axis_zyx"]) * ft_null
-    ft_deriv_ref_base = jax.lax.stop_gradient(deriv_band * ft_band)
-    ft_deriv_refs = jnp.stack(
-        [proj_k(mc["ref_axis_1_zyx"]) * ft_deriv_ref_base, proj_k(mc["ref_axis_2_zyx"]) * ft_deriv_ref_base], axis=0
-    )
+    # 2. Wilson-regime Fourier log-power isotropy strictly for d <= 4.5 A (auto-compiled out if unresolved)
+    if use_wilson:
+        ft_active = ft_null.ravel()[mc["active_idx"]]
+        power_active = ft_active.real ** 2 + ft_active.imag ** 2
+        power_measured = jax.lax.stop_gradient(
+            jax.ops.segment_sum(mc["measured_weights"] * power_active, mc["active_shell"], num_segments=n_shells)
+            / jnp.maximum(mc["measured_count"], 1.0)
+        )
+        power_missing = (
+            jax.ops.segment_sum(mc["missing_weights"] * power_active, mc["active_shell"], num_segments=n_shells)
+            / jnp.maximum(mc["missing_count"], 1.0)
+        )
+        eps = 1e-4 * power_measured + 1e-12
+        loss_wilson = (
+            jnp.sum(mc["valid_shells"] * (jnp.log(power_missing + eps) - jnp.log(power_measured + eps)) ** 2)
+            / mc["n_valid_shells"]
+        )
+    else:
+        loss_wilson = jnp.float32(0.0)
 
-    sample_idx = mc["mask_sample_idx"]
-    deriv_missing = jnp.fft.irfftn(ft_deriv_missing, s=vol_shape).ravel()[sample_idx]
-    deriv_refs = jax.lax.stop_gradient(
-        jnp.fft.irfftn(ft_deriv_refs, s=vol_shape, axes=(-3, -2, -1))
-    ).reshape(2, -1)[:, sample_idx]
-
-    sorted_unit_rms = lambda arr: jnp.sort(arr) / jnp.sqrt(jnp.mean(arr ** 2) + 1e-12)
-    q_missing = sorted_unit_rms(deriv_missing)
-    q_ref_1, q_ref_2 = sorted_unit_rms(deriv_refs[0]), sorted_unit_rms(deriv_refs[1])
-    # Symmetrize quantiles so the target is invariant to eigenvector sign flips
-    q_ref = mc["ref_weight_1"] * 0.5 * (q_ref_1 - q_ref_1[::-1]) + mc["ref_weight_2"] * 0.5 * (q_ref_2 - q_ref_2[::-1])
-    loss_phase = jnp.mean((q_missing - q_ref) ** 2)
-
-    return loss_amp + 3.0 * loss_phase, loss_amp, loss_phase
+    return loss_dm + 0.5 * loss_wilson, loss_dm, loss_wilson
 
 
 def adapt_merge_gaussians(model, grads, h1_grads, h2_grads, key, target_peak, mask,
@@ -243,10 +241,11 @@ def adapt_merge_gaussians(model, grads, h1_grads, h2_grads, key, target_peak, ma
     return nnx.Optimizer(model, optax.adam(schedule), wrt=nnx.Param)
 
 
-@partial(jax.jit, static_argnames=("update", "freeze_local_sigma", "use_missing_cone", "n_shells"))
+@partial(jax.jit, static_argnames=("update", "freeze_local_sigma", "use_missing_cone", "use_wilson", "n_shells"))
 def sharpening_step_volume(graphdef, state, half1_data, half2_data, mask, loss_weights,
                            forward_weight, smooth_grad_weight, missing_cone, l1_weight, sigma_bounds,
-                           update=True, freeze_local_sigma=False, use_missing_cone=False, n_shells=1):
+                           update=True, freeze_local_sigma=False, use_missing_cone=False,
+                           use_wilson=False, n_shells=1):
     model, optimizer = nnx.merge(graphdef, state)
 
     def loss_fn(model):
@@ -266,9 +265,11 @@ def sharpening_step_volume(graphdef, state, half1_data, half2_data, mask, loss_w
         raw_smooth = jnp.sum(smooth_grad_weight * (residual_ft.real ** 2 + residual_ft.imag ** 2)) / active_voxels
 
         if use_missing_cone:
-            raw_mc, mc_amp, mc_phase = _missing_cone_loss(recon_ft, missing_cone, n_shells, half1_data.shape)
+            raw_mc, mc_dm, mc_wilson = _missing_cone_loss(
+                recon_ft, mask, missing_cone, half1_data.shape, use_wilson=use_wilson, n_shells=n_shells
+            )
         else:
-            raw_mc = mc_amp = mc_phase = jnp.float32(0.0)
+            raw_mc = mc_dm = mc_wilson = jnp.float32(0.0)
 
         raw_bound = jnp.mean(nnx.relu(jnp.abs(model.means.get_value()) - 0.9) ** 2)
         sigmas = model.get_sigmas(clip=False)
@@ -281,7 +282,7 @@ def sharpening_step_volume(graphdef, state, half1_data, half2_data, mask, loss_w
         total_loss = recon_loss + smooth_loss + mc_loss + bound_loss + sigma_loss
         return total_loss, {
             "recon": recon_loss, "smooth": smooth_loss, "mc": mc_loss,
-            "mc_amp": mc_amp, "mc_phase": mc_phase,
+            "mc_dm": mc_dm, "mc_wilson": mc_wilson,
             "bound": bound_loss, "sigma": sigma_loss,
             "raw_smooth": raw_smooth, "raw_bound": raw_bound, "raw_sigma": raw_sigma,
         }
@@ -360,32 +361,24 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
     # Missing-cone null-space prior setup (auto-disabled on isotropic maps)
     mc_plan = deconv["missing_cone"]
     mc_active = bool(mc_plan["active"] and mc_weight > 0.0)
+    wilson_active = bool(mc_active and mc_plan["wilson_active"])
     n_shells = int(mc_plan["n_shells"])
     if mc_active:
-        inside_indices = np.flatnonzero(inside.ravel())
-        if inside_indices.size > 32768:
-            inside_indices = np.random.default_rng(42).choice(inside_indices, size=32768, replace=False)
         missing_cone = {
-            **{k: mc_plan[k] for k in (
-                "gate", "taper", "bandpass", "active_idx", "active_shell",
+            k: mc_plan[k] for k in (
+                "gate", "taper", "active_idx", "active_shell",
                 "measured_weights", "missing_weights", "measured_count",
                 "missing_count", "valid_shells", "n_valid_shells",
-            )},
-            "missing_axis_zyx": jnp.asarray(mc_plan["missing_axis_zyx"], dtype=jnp.float32),
-            "ref_axis_1_zyx": jnp.asarray(mc_plan["ref_axis_1_zyx"], dtype=jnp.float32),
-            "ref_axis_2_zyx": jnp.asarray(mc_plan["ref_axis_2_zyx"], dtype=jnp.float32),
-            "ref_weight_1": jnp.float32(mc_plan["ref_weight_1"]),
-            "ref_weight_2": jnp.float32(mc_plan["ref_weight_2"]),
-            "freq_z": jnp.asarray(freq_z, dtype=jnp.float32),
-            "freq_y": jnp.asarray(freq_y, dtype=jnp.float32),
-            "freq_x": jnp.asarray(freq_x, dtype=jnp.float32),
-            "mask_sample_idx": jnp.asarray(inside_indices, dtype=jnp.int32),
+            )
         }
-        # Flip (z, y, x) -> (x, y, z) to match model.means coordinates
         missing_axis_xyz = jnp.asarray(mc_plan["missing_axis_zyx"][::-1], dtype=jnp.float32)
+        wilson_msg = (
+            f"+ Wilson isotropy (<= {mc_plan['wilson_res_A']:.1f} A, {int(mc_plan['n_valid_shells'])} shells)"
+            if wilson_active else "(Wilson <= 4.5 A off)"
+        )
         print(f"{bcolors.OKBLUE}Missing-cone recovery: axis (z,y,x)={np.round(mc_plan['missing_axis_zyx'], 2)} "
               f"| miss {mc_plan['missing_fraction']:.1%} | gate u/v={mc_plan['gate_missing']:.2f}/{mc_plan['gate_ref']:.2f} "
-              f"| band <= {mc_plan['low_res_A']:.1f} A (mc_weight {mc_weight:.3f}){bcolors.ENDC}")
+              f"| null-space DM {wilson_msg} (mc_weight {mc_weight:.2f}){bcolors.ENDC}")
     else:
         missing_cone, missing_axis_xyz = None, None
 
@@ -412,6 +405,7 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
 
     l1_weight_j = jnp.float32(l1_weight)
     freeze_steps = min(n_iterations, max_iterations // 3)
+    mc_start = freeze_steps // 2
     densify_stop = int(0.75 * max_iterations)
 
     print(f"\n{bcolors.OKCYAN}###### Starting Adaptive Fit on {grid_size}^3 volume... ######{bcolors.ENDC}")
@@ -427,12 +421,14 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
         for i in range(max_iterations):
             is_densify = (i > 0 and i % n_iterations == 0 and i <= densify_stop)
             freeze_local = local_sigma and (i < freeze_steps)
-            use_missing_cone = mc_active and (i >= freeze_steps)
+            use_missing_cone = mc_active and (i >= mc_start)
+            use_wilson = wilson_active and use_missing_cone
 
-            step_args = (active_mask, loss_weights, forward_weight, smooth_grad_weight, missing_cone, l1_weight_j, sigma_bounds)
-            # Zero shared priors when measuring independent half-map gradients
+            step_args = (active_mask, loss_weights, forward_weight, smooth_grad_weight, missing_cone, l1_weight_j,
+                         sigma_bounds)
             eval_weights = {"smooth": loss_weights["smooth"], "bound": zero_f32, "sigma": zero_f32, "mc": zero_f32}
-            eval_args = (active_mask, eval_weights, forward_weight, smooth_grad_weight, missing_cone, zero_f32, sigma_bounds)
+            eval_args = (active_mask, eval_weights, forward_weight, smooth_grad_weight, missing_cone, zero_f32,
+                         sigma_bounds)
 
             if is_densify:
                 key, subkey = jax.random.split(key)
@@ -443,18 +439,18 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
                     sigma_base = jax.nn.softplus(model.sigma_param.get_value())[0]
                     current_sigmas = jnp.maximum(model.get_sigmas(clip=False), 1.001 * levels[0])
                     narrowed = current_sigmas < sigma_anchor
-                    # Midpoint test: L_m(current) < L_m(anchor) <=> grad_m(midpoint) > 0 for both halves
-                    test_sigmas = jnp.where(narrowed, 0.5 * (sigma_anchor + current_sigmas), current_sigmas) if i > freeze_steps else current_sigmas
+                    test_sigmas = jnp.where(narrowed, 0.5 * (sigma_anchor + current_sigmas),
+                                            current_sigmas) if i > freeze_steps else current_sigmas
                     model.delta_sigma = nnx.Param(test_sigmas - sigma_base)
                     graphdef, state = nnx.split((model, optimizer))
 
                 _, _, h1_grads, _ = sharpening_step_volume(
                     graphdef, state, half1_data, half1_data, *eval_args,
-                    update=False, use_missing_cone=False, n_shells=n_shells
+                    update=False, use_missing_cone=False, use_wilson=False, n_shells=n_shells
                 )
                 _, _, h2_grads, _ = sharpening_step_volume(
                     graphdef, state, half2_data, half2_data, *eval_args,
-                    update=False, use_missing_cone=False, n_shells=n_shells
+                    update=False, use_missing_cone=False, use_wilson=False, n_shells=n_shells
                 )
 
                 if local_sigma:
@@ -482,24 +478,31 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
                     sigma_anchor = model.get_sigmas(clip=True)
                 graphdef, state = nnx.split((model, optimizer))
 
-            if i == 0 or is_densify or (mc_active and i == freeze_steps):
+            if i == 0 or is_densify or (mc_active and i == mc_start):
                 _, aux, _, _ = sharpening_step_volume(
                     graphdef, state, half1_data, half2_data, *step_args,
-                    update=False, use_missing_cone=use_missing_cone, n_shells=n_shells
+                    update=False, use_missing_cone=use_missing_cone, use_wilson=use_wilson, n_shells=n_shells
                 )
                 loss_weights = recalibrate_weights(aux)
-                step_args = (active_mask, loss_weights, forward_weight, smooth_grad_weight, missing_cone, l1_weight_j, sigma_bounds)
+                step_args = (active_mask, loss_weights, forward_weight, smooth_grad_weight, missing_cone, l1_weight_j,
+                             sigma_bounds)
 
             loss_val, aux, grads, state = sharpening_step_volume(
                 graphdef, state, half1_data, half2_data, *step_args,
-                update=True, freeze_local_sigma=freeze_local, use_missing_cone=use_missing_cone, n_shells=n_shells
+                update=True, freeze_local_sigma=freeze_local,
+                use_missing_cone=use_missing_cone, use_wilson=use_wilson, n_shells=n_shells
             )
 
             if i % 1 == 0 or is_densify or i == max_iterations - 1:
                 model, _ = nnx.merge(graphdef, state)
                 sigma_now = float(jax.nn.softplus(model.sigma_param.get_value())[0])
-                sig_str = f"{sigma_now:.3f}" + (f" loc {sigma_summary(model.get_sigmas(clip=True))}" if local_sigma else "")
-                mc_str = f" | MC: a={float(aux['mc_amp']):.2f} p={float(aux['mc_phase']):.3f}" if use_missing_cone else ""
+                sig_str = f"{sigma_now:.3f}" + (
+                    f" loc {sigma_summary(model.get_sigmas(clip=True))}" if local_sigma else "")
+                if use_missing_cone:
+                    w_str = f" w={float(aux['mc_wilson']):.2f}" if use_wilson else ""
+                    mc_str = f" | MC: dm={float(aux['mc_dm']):.3f}{w_str}"
+                else:
+                    mc_str = ""
                 pbar.set_postfix_str(
                     f"| Tot: {float(loss_val):.5f} | K: {current_k:04d} | sig: {sig_str} "
                     f"| REC: {float(aux['recon']):.5f} | SMO: {float(aux['smooth']):.5f}{mc_str} "
@@ -538,7 +541,7 @@ def main():
     parser.add_argument("--sr", type=float, required=True)
     parser.add_argument("--n_jobs", required=False, type=int, default=1)
     parser.add_argument("--l1_weight", required=False, type=float, default=0.2)
-    parser.add_argument("--mc_weight", required=False, type=float, default=0.3)
+    parser.add_argument("--mc_weight", required=False, type=float, default=0.05)
     parser.add_argument("--power_boost", required=False, type=float, default=1.0)
     parser.add_argument("--output_gain", required=False, type=float, default=0.0,
                         help="gain of the Gaussian model (fit stays at fit_gain); 0 = no cap")
@@ -554,7 +557,7 @@ def main():
     half2_raw = ImageHandler(args.half_map_2).getData()
 
     pad_sigma_px = max(3.0 / args.sr, 2.0)
-    grown_mask = distance_transform_edt(mask_data <= 0) <= (2.0 * pad_sigma_px)
+    grown_mask = distance_transform_edt(mask_data < 0.5) <= (2.0 * pad_sigma_px)
     mask_fsc = gaussian_filter(grown_mask.astype(np.float32), sigma=pad_sigma_px)
 
     half1_soft = half1_raw * mask_fsc
@@ -564,7 +567,7 @@ def main():
     _, deconv = compute_fsc_weight(
         half1=half1_raw, half2=half2_raw, mask=mask_fsc, mode="wiener_deconv", n_cones=250,
         cone_angle=20.0, phase_randomize=True, hard_cones=True, sr=args.sr, max_gain=None,
-        output_gain=args.output_gain, low_res=10.0, power_boost=args.power_boost,
+        output_gain=args.output_gain, low_res=10.0, power_boost=args.power_boost
     )
 
     save_fourier_3dfsc(deconv["wiener_c2"], "3dfsc.mrc")
@@ -579,7 +582,7 @@ def main():
         l1_weight=args.l1_weight, mc_weight=args.mc_weight,
         max_iterations=args.max_iterations, learning_rate=0.01,
         max_gaussians=args.max_gaussians, init_spacing_px=init_spacing_px,
-        detail_spacing_px=detail_spacing_px, local_sigma=True, sigma_level_ratio=1.45,
+        detail_spacing_px=detail_spacing_px, local_sigma=True, sigma_level_ratio=1.25,
     )
 
     vol_splatted = np.array(model(no_ringing=True))
