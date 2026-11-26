@@ -14,6 +14,7 @@ from einops import rearrange
 import dm_pix
 import pynndescent
 from scipy.spatial import cKDTree
+from scipy.special import ive
 from hax.utils.fsc import hermitian_multiplicity, _shell_index, _shell_fsc
 from cuml.neighbors.nearest_neighbors import NearestNeighbors
 from xmipp_metadata.image_handler import ImageHandler
@@ -330,42 +331,106 @@ def universal_fourier_splat(image_size, coords_px, apix, b_factors, elements_idx
     pad_factor = 1 if image_size > 256 else 2
     return ctfFilter(images, ctfs, pad_factor=pad_factor)
 
+@jax.custom_vjp
+def rfftn3_batched(x):
+    """rfftn 3D on last 3 axis (..., D, H, W) (faster)."""
+    return jnp.fft.rfftn(x, axes=(-3, -2, -1))
+
+def _rfftn3_fwd(x):
+    return jnp.fft.rfftn(x, axes=(-3, -2, -1)), x.shape[-3:]
+
+def _rfftn3_bwd(vol_shape, g):
+    h = jnp.full((g.shape[-1],), 0.5, dtype=jnp.float32).at[0].set(1.0)
+    if vol_shape[-1] % 2 == 0:
+        h = h.at[-1].set(1.0)
+    return (jnp.fft.irfftn(jnp.conj(g) * h, s=vol_shape, axes=(-3, -2, -1)) * float(np.prod(vol_shape)),)
+
+rfftn3_batched.defvjp(_rfftn3_fwd, _rfftn3_bwd)
+
+def _make_blur_3d_sep(var_px: float):
+    if var_px < 1e-4:
+        return lambda vol: vol
+
+    r = max(2, int(np.ceil(3.5 * np.sqrt(var_px))))
+    d = np.arange(-r, r + 1, dtype=np.float64)
+    k = np.exp(-0.5 * (d ** 2) / float(var_px))
+    k /= k.sum()
+    k_half = tuple(float(k[r + i]) for i in range(r + 1))
+
+    def _blur_1d(vol, axis):
+        n = vol.shape[axis]
+        pad = [(0, 0), (0, 0), (0, 0)]
+        pad[axis] = (r, r)
+        p = jnp.pad(vol, pad)
+        sl = [slice(None), slice(None), slice(None)]
+        sl[axis] = slice(r, r + n)
+        out = k_half[0] * p[tuple(sl)]
+        for i in range(1, r + 1):
+            sl_l = sl.copy(); sl_l[axis] = slice(r - i, r - i + n)
+            sl_r = sl.copy(); sl_r[axis] = slice(r + i, r + i + n)
+            out = out + k_half[i] * (p[tuple(sl_l)] + p[tuple(sl_r)])
+        return out
+
+    def _apply(vol):
+        return _blur_1d(_blur_1d(_blur_1d(vol, 2), 1), 0)
+
+    @jax.custom_vjp
+    def blur(vol):
+        return _apply(vol)
+
+    blur.defvjp(lambda vol: (_apply(vol), None), lambda _, g: (_apply(g),))
+    return blur
+
+_CORNERS = jnp.array([[i & 1, (i >> 1) & 1, (i >> 2) & 1] for i in range(8)], dtype=jnp.int32)
+def splat_trilinear_levels(grid_shape, n_levels, means, weights, idx, t):
+    grid_coords = (means * (0.5 * grid_shape)) + (0.5 * grid_shape)
+    base = jax.lax.stop_gradient(jnp.floor(grid_coords)).astype(jnp.int32)
+    rem = grid_coords - base
+
+    c = jnp.prod(jnp.where(_CORNERS[None, :, :], rem[:, None, :], 1.0 - rem[:, None, :]), axis=-1)
+    coords = base[:, None, :] + _CORNERS[None, :, :]
+    iz, iy, ix = coords[..., 2].ravel(), coords[..., 1].ravel(), coords[..., 0].ravel()
+    l0 = jnp.repeat(idx, 8)
+
+    vols = jnp.zeros((n_levels, grid_shape, grid_shape, grid_shape), dtype=jnp.float32)
+    vols = vols.at[(l0, iz, iy, ix)].add(((weights * (1.0 - t))[:, None] * c).ravel())
+    vols = vols.at[(l0 + 1, iz, iy, ix)].add(((weights * t)[:, None] * c).ravel())
+    return vols
 
 class FastVariableBlur3D(nnx.Module):
-    def __init__(self, shape: tuple[int, int, int]):
-        """
-        Args:
-            shape: (Depth, Height, Width) of the input volume.
-        """
+    def __init__(self, shape: tuple[int, int, int], sigma_levels=None):
         self.d, self.h, self.w = shape
-
-        # 1. Precompute Frequency Grid Coordinates
-        # We use broadcasting to create the grid implicitly (saves memory).
-        # fz shape: (D, 1, 1)
         fz = jnp.fft.fftfreq(self.d)[:, None, None]
-        # fy shape: (1, H, 1)
         fy = jnp.fft.fftfreq(self.h)[None, :, None]
-        # fx shape: (1, 1, W/2 + 1) - rfft saves half the space on the last dim
         fx = jnp.fft.rfftfreq(self.w)[None, None, :]
+        self.f_sq = (fz ** 2 + fy ** 2 + fx ** 2).astype(jnp.float32)
 
-        # 2. Precompute Squared Frequency Radius
-        # Broadcasting automatically expands this to (D, H, W/2+1)
-        self.f_sq = fz ** 2 + fy ** 2 + fx ** 2
+        self.sigma_levels = tuple(float(s) for s in sigma_levels) if sigma_levels is not None else None
+        if self.sigma_levels is not None:
+            self.level_vars = jnp.asarray(self.sigma_levels, dtype=jnp.float32) ** 2
+            delta_vars = [max(self.sigma_levels[l + 1] ** 2 - self.sigma_levels[l] ** 2, 0.0)
+                          for l in range(len(self.sigma_levels) - 1)]
+            self._step_blurs = tuple(_make_blur_3d_sep(dv) for dv in delta_vars)
+            base_var_net = max(self.sigma_levels[0] ** 2 - (1.0 / 6.0), 0.04)
+            self._base_ft = jnp.exp(-2.0 * (jnp.pi ** 2) * base_var_net * self.f_sq).astype(jnp.float32)
 
-    def __call__(self, x: jax.Array, sigma: float, no_ringing=False) -> jax.Array:
-        """
-        Args:
-            x: Input volume batch (Batch, Depth, Height, Width, Channel) -> NDHWC
-            sigma: The blur strength (pixels/voxels).
-        """
+    def splat_local_sigma(self, means: jax.Array, weights: jax.Array, sigmas: jax.Array, return_ft=False) -> jax.Array:
+        n_levels = len(self.sigma_levels)
+        var = jnp.clip(sigmas, self.sigma_levels[0], self.sigma_levels[-1]) ** 2
+        idx = jax.lax.stop_gradient(jnp.clip(jnp.searchsorted(self.level_vars, var, side="right") - 1, 0, n_levels - 2))
+        t = jnp.clip((var - self.level_vars[idx]) / (self.level_vars[idx + 1] - self.level_vars[idx]), 0.0, 1.0)
+
+        vols = splat_trilinear_levels(self.d, n_levels, means, weights, idx, t)
+        acc = vols[-1]
+        for l in range(n_levels - 2, -1, -1):
+            acc = vols[l] + self._step_blurs[l](acc)
+        recon_ft = rfftn3_batched(acc) * self._base_ft
+        return recon_ft if return_ft else jnp.fft.irfftn(recon_ft, s=(self.d, self.h, self.w))
+
+def __call__(self, x: jax.Array, sigma: float, no_ringing=False, return_ft=False) -> jax.Array:
         if not no_ringing:
-            # 3. Generate Gaussian Mask on-the-fly
-            # Formula: exp(-2 * pi^2 * sigma^2 * (u^2 + v^2 + w^2))
-            mask = jnp.exp(-2 * jnp.pi ** 2 * sigma ** 2 * self.f_sq)
+            mask = jnp.exp(-2.0 * jnp.pi ** 2 * sigma ** 2 * self.f_sq)
         else:
-            # 3. Generate Gaussian Mask on-the-fly
-            # DFT of the Gaussian sampled on the voxel grid (separable). The continuous transfer
-            # exp(-2 * pi^2 * sigma^2 * f^2) cut at Nyquist gives sinc ripples (-2.6% at sigma 0.45)
             def kernel_1d(n):
                 t = jnp.fft.fftfreq(n) * n
                 k = jnp.exp(-0.5 * t ** 2 / sigma ** 2)
@@ -376,36 +441,18 @@ class FastVariableBlur3D(nnx.Module):
             gx = jnp.fft.rfft(kernel_1d(self.w)).real
             mask = gz[:, None, None] * gy[None, :, None] * gx[None, None, :]
 
-        # 4. RFFTN (Real -> Complex, N-dimensional)
-        # We perform FFT over axes 1 (D), 2 (H), 3 (W).
-        # Batch (0) and Channel (4) are preserved automatically.
         spectrum = jnp.fft.rfftn(x, axes=(1, 2, 3))
-
-        # 5. Apply Mask
-        # Expand mask dimensions to match spectrum:
-        # Mask is (D, H, W_half) -> (1, D, H, W_half, 1) for broadcasting
-        filtered_spectrum = spectrum * mask[None, ..., None]
-
-        # 6. IRFFTN (Complex -> Real, N-dimensional)
-        # We must explicitly specify 's' (shape) to ensure the output matches
-        # the input dimensions exactly (avoids truncation on odd sizes).
-        return jnp.fft.irfftn(
-            filtered_spectrum,
-            s=(self.d, self.h, self.w),
-            axes=(1, 2, 3)
-        )
-
-        # (Batch, D, H, W, Channels)
-        return jnp.transpose(out, (0, 2, 3, 4, 1))
-
+        filtered = spectrum * mask[None, ..., None]
+        return filtered if return_ft else jnp.fft.irfftn(filtered, s=(self.d, self.h, self.w), axes=(1, 2, 3))
 
 # --- 2. FLAX NNX MODEL ---
 
 class GaussianSplatModel(nnx.Module):
 
     @save_config
-    def __init__(self, grid_size, sigma=1.0, n_init=None, manual_init=None, *, rngs: nnx.Rngs):
+    def __init__(self, grid_size, sigma=1.0, n_init=None, manual_init=None, sigma_levels=None, *, rngs: nnx.Rngs):
         self.grid_size = grid_size
+        self.sigma_levels = tuple(float(s) for s in sigma_levels) if sigma_levels is not None else None
 
         # Define Parameters using nnx.Param
         if n_init is not None:
@@ -432,8 +479,24 @@ class GaussianSplatModel(nnx.Module):
         else:
             raise ValueError("Provide either n_init or manual_init")
 
+        if self.sigma_levels is not None:
+            if manual_init is not None and "delta_sigma" in manual_init:
+                d_sig = jnp.array(manual_init["delta_sigma"], dtype=jnp.float32)
+            else:
+                d_sig = jnp.zeros((self.means.get_value().shape[0],), dtype=jnp.float32)
+            self.delta_sigma = nnx.Param(d_sig)
+        else:
+            self.delta_sigma = None
+
         # Gaussian filter
-        self.gaussian_filter_3d = FastVariableBlur3D((grid_size, grid_size, grid_size))
+        self.gaussian_filter_3d = FastVariableBlur3D((grid_size, grid_size, grid_size), sigma_levels=self.sigma_levels)
+
+    def get_sigmas(self, clip=True):
+        sigma_base = jax.nn.softplus(self.sigma_param.get_value())[0]
+        if self.delta_sigma is None:
+            return sigma_base
+        s = sigma_base + self.delta_sigma.get_value()
+        return jnp.clip(s, self.sigma_levels[0], self.sigma_levels[-1]) if clip else s
 
     def update_config(self):
         if self.config["manual_init"] is None:
@@ -441,6 +504,10 @@ class GaussianSplatModel(nnx.Module):
         else:
             self.config["manual_init"]["means"] = np.array(self.means.get_value())
             self.config["manual_init"]["weights"] = np.array(self.weights.get_value())
+            if self.delta_sigma is not None:
+                self.config["manual_init"]["delta_sigma"] = np.array(self.delta_sigma.get_value())
+        if self.sigma_levels is not None:
+            self.config["sigma_levels"] = self.sigma_levels
 
     def __call__(self, **kwargs):
         # Forward pass logic
@@ -458,21 +525,6 @@ class GaussianSplatModel(nnx.Module):
             # Precompute batch shifts
             shifts = projection_parameters["shifts"]
             sr = projection_parameters.get("sr", 1.0)
-            pad_factor = 1 if self.grid_size > 256 else 2
-            #if "ctfDefocusU" in projection_parameters.keys():
-            #    defocusU = projection_parameters["ctfDefocusU"]
-            #    defocusV = projection_parameters["ctfDefocusV"]
-            #    defocusAngle = projection_parameters["ctfDefocusAngle"]
-            #    cs = projection_parameters["ctfSphericalAberration"]
-            #    kv = projection_parameters["ctfVoltage"][0]
-            #    ctf = computeCTF(defocusU, defocusV, defocusAngle, cs, kv,
-            #                     projection_parameters["sr"],
-            #                     [pad_factor * self.grid_size, int(pad_factor * 0.5 * self.grid_size + 1)],
-            #                     rotations.shape[0], True)
-            #else:
-            #    ctf = jnp.ones(
-            #        [rotations.shape[0], pad_factor * self.grid_size, int(pad_factor * 0.5 * self.grid_size + 1)],
-            #        dtype=means.dtype)
 
             # Precompute batch CTFs
             pad_factor = 1 if self.grid_size > 256 else 2
@@ -499,16 +551,6 @@ class GaussianSplatModel(nnx.Module):
                                                          kwargs.pop("sigma"), kwargs.pop("grid"),
                                                          rotations, shifts, ctf, point_weights=weights)
                 else:
-                    #in_axes_m = 0 if means.ndim == 3 else None
-                    #in_axes_w = 0 if (hasattr(weights, 'ndim') and weights.ndim == 2) else None
-
-                    #final_images = jax.vmap(
-                    #    lambda m, w, r, sh, c: splat_weights_bilinear(
-                    #        self.grid_size, m, w, sigma, r[None, ...], sh[None, ...], c[None, ...], is_xyz=True
-                    #    )[0],
-                    #    in_axes=(in_axes_m, in_axes_w, 0, 0, 0)
-                    #)(means, weights, rotations, shifts, ctf)
-
                     b_factors = kwargs.pop("b_factors")
                     elements_idx = kwargs.pop("elements_idx")
                     final_images = universal_fourier_splat(
@@ -528,10 +570,19 @@ class GaussianSplatModel(nnx.Module):
         else:
             if kwargs.pop("place_deltas", False):
                 return splat_weights(self.grid_size, means, weights)
+
+            no_ringing = bool(kwargs.pop("no_ringing", False))
+            return_ft = bool(kwargs.pop("return_ft", False))
+
+            if self.delta_sigma is not None:
+                return self.gaussian_filter_3d.splat_local_sigma(
+                    means, weights, self.get_sigmas(clip=True), return_ft=return_ft
+                )
+
             else:
                 final_vol = splat_weights_trilinear(self.grid_size, means, weights)
                 return self.gaussian_filter_3d(final_vol[None, ..., None], sigma,
-                                               no_ringing=True if "no_ringing" in kwargs.keys() else False)[0, ..., 0]
+                                               no_ringing=no_ringing, return_ft=return_ft)[0, ..., 0]
 
 
 class GlobalAdjustment(nnx.Module):

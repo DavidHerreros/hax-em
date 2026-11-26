@@ -127,7 +127,7 @@ def precompute_target_vectorial(vol, apix, sigma_s):
     tf = ft * W
 
     tpi = 2.0j * jnp.pi
-    g2 = sum(jnp.fft.irfftn(tpi * k * ft, s=shape) ** 2 for k in (kx, ky, kz))
+    g2 = sum(jnp.fft.irfftn(tpi * k * env * ft, s=shape) ** 2 for k in (kx, ky, kz))
     fgt2 = jnp.fft.rfftn(g2)
 
     return tf, fgt2, W
@@ -581,22 +581,22 @@ class RigidEngine:
 
         coords, weights = self.topo.all_coords, self.topo.atom_weights
         rg = float(jnp.sqrt(jnp.sum(weights[:, None] * coords ** 2) / jnp.sum(weights)))
-
         box = jnp.array(vol_s_orig.shape) * apix_s
-        def vectorial_cc(x, rot, shift, e_t=None):
+
+        def vectorial_cc(x, rot, shift):
             R = expm_so3(x[:3] / rg) @ rot
             xyz = coords @ R.T + self.center_proj + shift + x[3:]
             probe = raster_s(xyz, weights)
             fp = jnp.fft.rfftn(probe)
             cc = jnp.sum(herm * jnp.real(jnp.conj(fp) * tf)) / n_vox
             e_p = jnp.sum(herm * W * jnp.abs(fp) ** 2) / n_vox
-            if e_t is None:
-                e_t = jnp.sum((probe > 1e-4 * jnp.max(probe)) * grad_t2)
+            mask = (probe > 1e-4 * jnp.max(probe)).astype(jnp.float32)
+            e_t = jnp.sum(mask * grad_t2)
             out = jnp.any((xyz < 0) | (xyz >= box))
-            return jnp.where(out, -1.0, cc / jnp.sqrt(e_p * e_t + 1e-30)), e_t
+            return jnp.where(out, -1.0, cc / jnp.sqrt(e_p * e_t + 1e-30))
 
         cc_fn = jit(vectorial_cc)
-        cc_and_grad_fn = jit(jax.value_and_grad(vectorial_cc, has_aux=True))
+        cc_and_grad_fn = jit(jax.value_and_grad(vectorial_cc))
 
         polished_cands = []
         cands_hand = [c for c in self.best_candidates if c["hand"] == hand][:n_polish]
@@ -605,20 +605,19 @@ class RigidEngine:
             rot = jnp.array(cand["rot"])
             shift = jnp.array(cand["shift"])
             R_start = rot
-            _, e_t = cc_fn(jnp.zeros(6), rot, shift)
 
             def value(x):
-                return float(cc_fn(jnp.asarray(x, jnp.float32), rot, shift, e_t)[0])
+                return float(cc_fn(jnp.asarray(x, jnp.float32), rot, shift))
 
             def value_and_grad(x):
-                (cc, _), grad = cc_and_grad_fn(jnp.asarray(x, jnp.float32), rot, shift, e_t)
+                cc, grad = cc_and_grad_fn(jnp.asarray(x, jnp.float32), rot, shift)
                 return float(cc), np.asarray(grad, np.float64)
 
             x = bfgs_maximise(value, value_and_grad, first_step=sigma_s, max_iter=polish_iters)
 
             rot = expm_so3(jnp.asarray(x[:3] / rg, jnp.float32)) @ rot
             shift = shift + jnp.asarray(x[3:], jnp.float32)
-            cc, _ = cc_fn(jnp.zeros(6), rot, shift)
+            cc = cc_fn(jnp.zeros(6), rot, shift)
 
             cand["rot"], cand["shift"], cand["cc_polished"] = rot, shift, float(cc)
             cand["turned_deg"] = angle_between_matrices(R_start, rot)
