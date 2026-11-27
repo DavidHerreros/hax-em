@@ -62,51 +62,54 @@ def sigma_summary(sigmas):
 
 
 def _missing_cone_loss(recon_ft, mask, mc, vol_shape, use_wilson=False, n_shells=1, solv_tau=0.40):
-    """Anisotropy-agnostic null-space density modification (C2 Welsch) + optional Wilson-regime (d <= 4.5 A) isotropy."""
-    ft_band = recon_ft * mc["taper"]
-    ft_null = jax.lax.stop_gradient(ft_band * mc["gate"]) + ft_band * (1.0 - mc["gate"])
+    """Null-space POCS: positive-PSF DM + 3D structure-tensor isotropy + 10 A->best_res power hinge (2.2)."""
+    ft_dm = recon_ft * mc["taper_dm"]
+    vol_null = jnp.fft.irfftn(jax.lax.stop_gradient(ft_dm * mc["gate"]) + ft_dm * (1.0 - mc["gate"]), s=vol_shape)
+    active = jnp.maximum(1.0, jnp.sum(mask))
+    pos_rms = jax.lax.stop_gradient(jnp.sqrt(jnp.sum((nnx.relu(vol_null) * mask) ** 2) / active + 1e-12))
+    nv = vol_null / pos_rms
 
-    # 1. Real-space density modification on vol_null (zero >4.5 A isotropy assumption; single irfftn)
-    vol_null = jnp.fft.irfftn(ft_null, s=vol_shape)
-    active_voxels = jnp.maximum(1.0, jnp.sum(mask))
-    pos_in_mask = nnx.relu(vol_null) * mask
-    pos_rms = jax.lax.stop_gradient(jnp.sqrt(jnp.sum(pos_in_mask ** 2) / active_voxels + 1e-12))
-    norm_vol = vol_null / pos_rms
-
+    # 1. Real-space density modification (non-negativity + Welsch solvent flattening)
     two_tau_sq = 2.0 * (solv_tau ** 2)
-    # Band-limited non-negativity over the full box (clears missing-cone negative fringes inside & outside mask)
-    loss_neg = jnp.sum((nnx.relu(-norm_vol) ** 2) / two_tau_sq) / active_voxels
-    # Saturated internal solvent flattening inside mask (sweeps low-density Z-streaks; vanishes on protein backbone)
-    pos_norm = nnx.relu(norm_vol)
-    loss_solv = jnp.sum(mask * (1.0 - jnp.exp(-(pos_norm ** 2) / two_tau_sq))) / active_voxels
-    loss_dm = loss_neg + loss_solv
+    loss_neg = jnp.sum((nnx.relu(-nv) ** 2) / two_tau_sq) / active
+    loss_solv = jnp.sum(mask * (1.0 - jnp.exp(-(nnx.relu(nv) ** 2) / two_tau_sq))) / active
 
-    # 2. Wilson-regime Fourier log-power isotropy strictly for d <= 4.5 A (auto-compiled out if unresolved)
-    if use_wilson:
-        ft_active = ft_null.ravel()[mc["active_idx"]]
-        power_active = ft_active.real ** 2 + ft_active.imag ** 2
-        power_measured = jax.lax.stop_gradient(
-            jax.ops.segment_sum(mc["measured_weights"] * power_active, mc["active_shell"], num_segments=n_shells)
-            / jnp.maximum(mc["measured_count"], 1.0)
-        )
-        power_missing = (
-            jax.ops.segment_sum(mc["missing_weights"] * power_active, mc["active_shell"], num_segments=n_shells)
-            / jnp.maximum(mc["missing_count"], 1.0)
-        )
-        eps = 1e-4 * power_measured + 1e-12
-        loss_wilson = (
-            jnp.sum(mc["valid_shells"] * (jnp.log(power_missing + eps) - jnp.log(power_measured + eps)) ** 2)
-            / mc["n_valid_shells"]
-        )
-    else:
-        loss_wilson = jnp.float32(0.0)
+    # 2. 3D structure-tensor isotropy in null-space (reconnects Z-smeared helices/sheets at ANY resolution)
+    gz = (nv[2:, 1:-1, 1:-1] - nv[:-2, 1:-1, 1:-1]) * 0.5
+    gy = (nv[1:-1, 2:, 1:-1] - nv[1:-1, :-2, 1:-1]) * 0.5
+    gx = (nv[1:-1, 1:-1, 2:] - nv[1:-1, 1:-1, :-2]) * 0.5
+    m_in = mask[1:-1, 1:-1, 1:-1]
+    grads = jnp.stack([gz, gy, gx], axis=0)
+    G = jnp.einsum("aijk,bijk,ijk->ab", grads, grads, m_in) / active
+    e_miss = jnp.maximum(jnp.sum(G * mc["cov_norm"]), 0.0)
+    e_perp = jnp.maximum(0.5 * (jnp.trace(G) - e_miss), 0.0)
+    loss_grad_iso = nnx.relu(jnp.log(0.90 * e_perp + 1e-8) - jnp.log(e_miss + 1e-8)) ** 2
+    loss_dm = loss_neg + loss_solv + 0.25 * loss_grad_iso
 
-    return loss_dm + 0.5 * loss_wilson, loss_dm, loss_wilson
+    if not use_wilson:
+        return loss_dm, loss_dm, jnp.float32(0.0)
+
+    # 3. One-sided Fourier power hinge [10 A -> best_res_A]: fills missing-cone deficits without crushing real anisotropy
+    ft_b = recon_ft * mc["taper"]
+    ft_a = (jax.lax.stop_gradient(ft_b * mc["gate"]) + ft_b * (1.0 - mc["gate"])).ravel()[mc["active_idx"]]
+    pwr = ft_a.real ** 2 + ft_a.imag ** 2
+    p_meas = jax.lax.stop_gradient(
+        jax.ops.segment_sum(mc["measured_weights"] * pwr, mc["active_shell"], num_segments=n_shells)
+        / jnp.maximum(mc["measured_count"], 1.0)
+    )
+    p_miss = (
+        jax.ops.segment_sum(mc["missing_weights"] * pwr, mc["active_shell"], num_segments=n_shells)
+        / jnp.maximum(mc["missing_count"], 1.0)
+    )
+    eps = 1e-4 * p_meas + 1e-12
+    deficit = nnx.relu(jnp.log(mc["shell_floor"] * p_meas + eps) - jnp.log(p_miss + eps))
+    loss_w = jnp.sum(mc["valid_shells"] * (deficit ** 2)) / mc["n_valid_shells"]
+    return loss_dm + 0.5 * loss_w, loss_dm, loss_w
 
 
 def adapt_merge_gaussians(model, grads, h1_grads, h2_grads, key, target_peak, mask,
                           max_gaussians=50000, merge_spacing_px=2.0, lr=0.01, polish_steps=0,
-                          missing_axis_xyz=None):
+                          missing_cov_xyz=None):
     grid_size = model.grid_size
     has_local = model.delta_sigma is not None
     levels = model.sigma_levels
@@ -167,7 +170,7 @@ def adapt_merge_gaussians(model, grads, h1_grads, h2_grads, key, target_peak, ma
         merged_sigmas = jnp.clip(jnp.sqrt(jnp.where(merged_weights > 0, merged_var, fallback_var)), levels[0], levels[-1])
         kernel_peak = discrete_kernel_peak(jnp.maximum(merged_sigmas, 0.5 * merge_spacing_px), grid_size)
 
-    # Split selection: half-map coherent gradients, missing-cone axis gradients, or exploding peaks
+    # Split selection: half-map coherent gradients, missing-cone/wedge gradients, or exploding peaks
     merged_grads = jax.ops.segment_sum(grad_means, group_inv, num_segments=n_groups)
     merged_grad_norm = jnp.linalg.norm(merged_grads, axis=-1)
     normalized_grads = merged_grad_norm / (target_peak + 1e-8)
@@ -175,9 +178,9 @@ def adapt_merge_gaussians(model, grads, h1_grads, h2_grads, key, target_peak, ma
     merged_grad_h1 = jax.ops.segment_sum(grad_h1, group_inv, num_segments=n_groups)
     merged_grad_h2 = jax.ops.segment_sum(grad_h2, group_inv, num_segments=n_groups)
     is_coherent = jnp.sum(merged_grad_h1 * merged_grad_h2, axis=-1) > 0
-    if missing_axis_xyz is not None:
-        axis_alignment = jnp.abs(jnp.sum(merged_grads * missing_axis_xyz[None, :], axis=-1)) / (merged_grad_norm + 1e-8)
-        is_valid_split = is_coherent | (axis_alignment > 0.7)
+    if missing_cov_xyz is not None:
+        quad = jnp.sum((merged_grads @ missing_cov_xyz) * merged_grads, axis=-1) / (merged_grad_norm ** 2 + 1e-8)
+        is_valid_split = is_coherent | (quad > 0.45)
     else:
         is_valid_split = is_coherent
 
@@ -265,9 +268,7 @@ def sharpening_step_volume(graphdef, state, half1_data, half2_data, mask, loss_w
         raw_smooth = jnp.sum(smooth_grad_weight * (residual_ft.real ** 2 + residual_ft.imag ** 2)) / active_voxels
 
         if use_missing_cone:
-            raw_mc, mc_dm, mc_wilson = _missing_cone_loss(
-                recon_ft, mask, missing_cone, half1_data.shape, use_wilson=use_wilson, n_shells=n_shells
-            )
+            raw_mc, mc_dm, mc_wilson = _missing_cone_loss(recon_ft, mask, missing_cone, half1_data.shape, use_wilson, n_shells)
         else:
             raw_mc = mc_dm = mc_wilson = jnp.float32(0.0)
 
@@ -345,7 +346,7 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
     forward_weight = deconv["forward_weight"]
     target_weight = deconv["target_weight"]
 
-    # Smoothed-gradient residual metric (bandpass peaked at 2*detail_spacing_px)
+    # Smoothed-gradient residual metric preconditioned by linear C^4-gated whitening (1.2)
     smooth_sigma_px = detail_spacing_px / np.pi
     freq_z = np.fft.fftfreq(grid_size)[:, None, None]
     freq_y = np.fft.fftfreq(grid_size)[None, :, None]
@@ -354,11 +355,11 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
     smooth_grad_weight = (
         (4.0 * np.pi ** 2) * freq_sq * np.exp(-4.0 * np.pi ** 2 * (smooth_sigma_px ** 2) * freq_sq) / float(grid_size) ** 3
     )
-    smooth_grad_weight = jnp.asarray(hermitian_multiplicity(grid_size) * smooth_grad_weight, dtype=jnp.float32)
-    print(f"{bcolors.OKBLUE}Residual metric: smoothed gradient, s {smooth_sigma_px:.2f} px "
-          f"(peak at {2.0 * np.pi * smooth_sigma_px:.2f} px){bcolors.ENDC}")
+    smooth_grad_weight = jnp.asarray(hermitian_multiplicity(grid_size) * smooth_grad_weight, dtype=jnp.float32) * deconv["whiten_weight"]
+    print(f"{bcolors.OKBLUE}Residual metric: whitened smoothed gradient (max boost {float(jnp.max(deconv['whiten_weight'])):.2f}x), "
+          f"s {smooth_sigma_px:.2f} px (peak at {2.0 * np.pi * smooth_sigma_px:.2f} px){bcolors.ENDC}")
 
-    # Missing-cone null-space prior setup (auto-disabled on isotropic maps)
+    # Missing-cone/wedge null-space prior setup (2.2; auto-disabled on isotropic maps)
     mc_plan = deconv["missing_cone"]
     mc_active = bool(mc_plan["active"] and mc_weight > 0.0)
     wilson_active = bool(mc_active and mc_plan["wilson_active"])
@@ -366,21 +367,21 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
     if mc_active:
         missing_cone = {
             k: mc_plan[k] for k in (
-                "gate", "taper", "active_idx", "active_shell",
+                "gate", "taper", "taper_dm", "cov_norm", "active_idx", "active_shell",
                 "measured_weights", "missing_weights", "measured_count",
-                "missing_count", "valid_shells", "n_valid_shells",
+                "missing_count", "valid_shells", "shell_floor", "n_valid_shells",
             )
         }
-        missing_axis_xyz = jnp.asarray(mc_plan["missing_axis_zyx"][::-1], dtype=jnp.float32)
+        missing_cov_xyz = mc_plan["cov_xyz"]
         wilson_msg = (
-            f"+ Wilson isotropy (<= {mc_plan['wilson_res_A']:.1f} A, {int(mc_plan['n_valid_shells'])} shells)"
-            if wilson_active else "(Wilson <= 4.5 A off)"
+            f"+ power hinge [{mc_plan['hinge_lo_A']:.1f}-{deconv['best_res_A']:.1f} A, {int(mc_plan['n_valid_shells'])} shells]"
+            if wilson_active else "(power hinge off)"
         )
         print(f"{bcolors.OKBLUE}Missing-cone recovery: axis (z,y,x)={np.round(mc_plan['missing_axis_zyx'], 2)} "
               f"| miss {mc_plan['missing_fraction']:.1%} | gate u/v={mc_plan['gate_missing']:.2f}/{mc_plan['gate_ref']:.2f} "
-              f"| null-space DM {wilson_msg} (mc_weight {mc_weight:.2f}){bcolors.ENDC}")
+              f"| null-space DM + 3D grad-iso {wilson_msg} (mc_weight {mc_weight:.2f}){bcolors.ENDC}")
     else:
-        missing_cone, missing_axis_xyz = None, None
+        missing_cone, missing_cov_xyz = None, None
 
     apply_filter = lambda vol, w: jnp.fft.irfftn(jnp.fft.rfftn(jnp.asarray(vol)) * w, s=vol.shape) * active_mask
     deconv_ref = np.asarray(apply_filter(consensus_vol, deconv["gain_out"]))
@@ -470,7 +471,7 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
                     model, grads, h1_grads, h2_grads, subkey, target_peak=target_peak,
                     mask=active_mask, max_gaussians=max_gaussians, merge_spacing_px=detail_spacing_px,
                     lr=current_lr, polish_steps=polish_steps,
-                    missing_axis_xyz=missing_axis_xyz if use_missing_cone else None,
+                    missing_cov_xyz=missing_cov_xyz if use_missing_cone else None,
                 )
 
                 current_k = int(model.means.get_value().shape[0])
