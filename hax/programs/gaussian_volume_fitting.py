@@ -79,7 +79,7 @@ from einops import rearrange
 import dm_pix
 import pynndescent
 from scipy.special import ive
-from hax.utils.fsc import hermitian_multiplicity, _shell_index, _shell_fsc
+from hax.utils.fsc import hermitian_multiplicity, _shell_index, _shell_fsc, _discrete_gauss_ft_1d, discrete_gauss_ft_3d
 from scipy.spatial import cKDTree
 from cuml.neighbors.nearest_neighbors import NearestNeighbors
 
@@ -416,40 +416,6 @@ def _rfftn3_bwd(vol_shape, g):
 
 rfftn3_batched.defvjp(_rfftn3_fwd, _rfftn3_bwd)
 
-def _make_blur_3d_sep(var_px: float):
-    if var_px < 1e-4:
-        return lambda vol: vol
-
-    r = max(2, int(np.ceil(3.5 * np.sqrt(var_px))))
-    d = np.arange(-r, r + 1, dtype=np.float64)
-    k = np.exp(-0.5 * (d ** 2) / float(var_px))
-    k /= k.sum()
-    k_half = tuple(float(k[r + i]) for i in range(r + 1))
-
-    def _blur_1d(vol, axis):
-        n = vol.shape[axis]
-        pad = [(0, 0), (0, 0), (0, 0)]
-        pad[axis] = (r, r)
-        p = jnp.pad(vol, pad)
-        sl = [slice(None), slice(None), slice(None)]
-        sl[axis] = slice(r, r + n)
-        out = k_half[0] * p[tuple(sl)]
-        for i in range(1, r + 1):
-            sl_l = sl.copy(); sl_l[axis] = slice(r - i, r - i + n)
-            sl_r = sl.copy(); sl_r[axis] = slice(r + i, r + i + n)
-            out = out + k_half[i] * (p[tuple(sl_l)] + p[tuple(sl_r)])
-        return out
-
-    def _apply(vol):
-        return _blur_1d(_blur_1d(_blur_1d(vol, 2), 1), 0)
-
-    @jax.custom_vjp
-    def blur(vol):
-        return _apply(vol)
-
-    blur.defvjp(lambda vol: (_apply(vol), None), lambda _, g: (_apply(g),))
-    return blur
-
 _CORNERS = jnp.array([[i & 1, (i >> 1) & 1, (i >> 2) & 1] for i in range(8)], dtype=jnp.int32)
 def splat_trilinear_levels(grid_shape, n_levels, means, weights, idx, t):
     grid_coords = (means * (0.5 * grid_shape)) + (0.5 * grid_shape)
@@ -461,10 +427,16 @@ def splat_trilinear_levels(grid_shape, n_levels, means, weights, idx, t):
     iz, iy, ix = coords[..., 2].ravel(), coords[..., 1].ravel(), coords[..., 0].ravel()
     l0 = jnp.repeat(idx, 8)
 
+    ok = (iz >= 0) & (iz < grid_shape) & (iy >= 0) & (iy < grid_shape) & (ix >= 0) & (ix < grid_shape)
+    sz, sy, sx = jnp.where(ok, iz, 0), jnp.where(ok, iy, 0), jnp.where(ok, ix, 0)
+    w0 = jnp.where(ok, ((weights * (1.0 - t))[:, None] * c).ravel(), 0.0)
+    w1 = jnp.where(ok, ((weights * t)[:, None] * c).ravel(), 0.0)
+
     vols = jnp.zeros((n_levels, grid_shape, grid_shape, grid_shape), dtype=jnp.float32)
-    vols = vols.at[(l0, iz, iy, ix)].add(((weights * (1.0 - t))[:, None] * c).ravel())
-    vols = vols.at[(l0 + 1, iz, iy, ix)].add(((weights * t)[:, None] * c).ravel())
+    vols = vols.at[(l0, sz, sy, sx)].add(w0)
+    vols = vols.at[(l0 + 1, sz, sy, sx)].add(w1)
     return vols
+
 
 class FastVariableBlur3D(nnx.Module):
     def __init__(self, shape: tuple[int, int, int], sigma_levels=None):
@@ -477,11 +449,10 @@ class FastVariableBlur3D(nnx.Module):
         self.sigma_levels = tuple(float(s) for s in sigma_levels) if sigma_levels is not None else None
         if self.sigma_levels is not None:
             self.level_vars = jnp.asarray(self.sigma_levels, dtype=jnp.float32) ** 2
-            delta_vars = [max(self.sigma_levels[l + 1] ** 2 - self.sigma_levels[l] ** 2, 0.0)
-                          for l in range(len(self.sigma_levels) - 1)]
-            self._step_blurs = tuple(_make_blur_3d_sep(dv) for dv in delta_vars)
-            base_var_net = max(self.sigma_levels[0] ** 2 - (1.0 / 6.0), 0.04)
-            self._base_ft = jnp.exp(-2.0 * (jnp.pi ** 2) * base_var_net * self.f_sq).astype(jnp.float32)
+            net_vars = [max(s ** 2 - (1.0 / 6.0), 0.04) for s in self.sigma_levels]
+            self._level_hz = jnp.asarray(np.stack([_discrete_gauss_ft_1d(self.d, v) for v in net_vars]))[:, :, None, None]
+            self._level_hy = jnp.asarray(np.stack([_discrete_gauss_ft_1d(self.h, v) for v in net_vars]))[:, None, :, None]
+            self._level_hx = jnp.asarray(np.stack([_discrete_gauss_ft_1d(self.w, v, rfft=True) for v in net_vars]))[:, None, None, :]
 
     def splat_local_sigma(self, means: jax.Array, weights: jax.Array, sigmas: jax.Array, return_ft=False) -> jax.Array:
         n_levels = len(self.sigma_levels)
@@ -490,26 +461,16 @@ class FastVariableBlur3D(nnx.Module):
         t = jnp.clip((var - self.level_vars[idx]) / (self.level_vars[idx + 1] - self.level_vars[idx]), 0.0, 1.0)
 
         vols = splat_trilinear_levels(self.d, n_levels, means, weights, idx, t)
-        acc = vols[-1]
-        for l in range(n_levels - 2, -1, -1):
-            acc = vols[l] + self._step_blurs[l](acc)
-        recon_ft = rfftn3_batched(acc) * self._base_ft
+        level_ft = rfftn3_batched(vols)
+        recon_ft = jnp.sum(level_ft * self._level_hz * self._level_hy * self._level_hx, axis=0)
         return recon_ft if return_ft else jnp.fft.irfftn(recon_ft, s=(self.d, self.h, self.w))
 
     def __call__(self, x: jax.Array, sigma: float, no_ringing=False, return_ft=False) -> jax.Array:
-        if not no_ringing:
-            mask = jnp.exp(-2.0 * jnp.pi ** 2 * sigma ** 2 * self.f_sq)
-        else:
-            def kernel_1d(n):
-                t = jnp.fft.fftfreq(n) * n
-                k = jnp.exp(-0.5 * t ** 2 / sigma ** 2)
-                return k / jnp.sum(k)
-
-            gz = jnp.fft.fft(kernel_1d(self.d)).real
-            gy = jnp.fft.fft(kernel_1d(self.h)).real
-            gx = jnp.fft.rfft(kernel_1d(self.w)).real
-            mask = gz[:, None, None] * gy[None, :, None] * gx[None, None, :]
-
+        s = sigma[0] if jnp.ndim(sigma) > 0 else sigma
+        mask = (
+            discrete_gauss_ft_3d((self.d, self.h, self.w), jnp.maximum(s ** 2 - (1.0 / 6.0), 0.04))
+            if no_ringing else jnp.exp(-2.0 * jnp.pi ** 2 * (s ** 2) * self.f_sq)
+        )
         spectrum = jnp.fft.rfftn(x, axes=(1, 2, 3))
         filtered = spectrum * mask[None, ..., None]
         return filtered if return_ft else jnp.fft.irfftn(filtered, s=(self.d, self.h, self.w), axes=(1, 2, 3))
@@ -577,6 +538,7 @@ class GaussianSplatModel(nnx.Module):
                 self.config["manual_init"]["delta_sigma"] = np.array(self.delta_sigma.get_value())
         if self.sigma_levels is not None:
             self.config["sigma_levels"] = self.sigma_levels
+        self.config["sigma"] = float(self.sigma_param.get_value()[0])
 
     def __call__(self, **kwargs):
         # Forward pass logic
