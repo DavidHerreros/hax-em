@@ -1,4 +1,11 @@
 import os, sys, argparse
+
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.expanduser("~/.cache/jax_cache"))
+os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
+
 from functools import partial
 import numpy as np
 import jax, optax
@@ -97,17 +104,19 @@ def init_gauss_clean3d(target_mean, forward_weight, mask, max_gaussians, init_sp
 
     win = 2 * max(int(round(0.5 * init_spacing_px)), 1) + 1
     win_dims = (win, win, win)
-    thresh = jnp.float32(0.02 * peak0)
-    inv_beam_peak = jnp.float32(loop_gain / beam_peak)
+    thresh = float(0.02 * peak0)
+    inv_beam_peak = float(loop_gain / beam_peak)
 
     @jax.jit
     def clean_loop(res_init):
-        def body(_, carry):
+        def body(carry, _):
             res, w_grid = carry
-            res_in = jnp.where(mask_bool, res, -jnp.inf)
-            local_max = jax.lax.reduce_window(res_in, -jnp.inf, jax.lax.max, win_dims, (1, 1, 1), "SAME")
-            is_peak = mask_bool & (res_in >= local_max) & (res_in > thresh)
-            dw = jnp.where(is_peak, res_in * inv_beam_peak, 0.0)
+            res_pos = jnp.where(mask_bool, jnp.maximum(res, 0.0), 0.0)
+            local_max = jax.lax.reduce_window(res_pos, 0.0, jax.lax.max, (win, 1, 1), (1, 1, 1), "SAME")
+            local_max = jax.lax.reduce_window(local_max, 0.0, jax.lax.max, (1, win, 1), (1, 1, 1), "SAME")
+            local_max = jax.lax.reduce_window(local_max, 0.0, jax.lax.max, (1, 1, win), (1, 1, 1), "SAME")
+            is_peak = mask_bool & (res_pos >= local_max) & (res_pos > thresh)
+            dw = jnp.where(is_peak, res_pos * inv_beam_peak, 0.0)
             dirty_delta = jnp.fft.irfftn(jnp.fft.rfftn(dw) * beam_ft, s=res.shape)
             return (res - dirty_delta, w_grid + dw), None
 
@@ -127,10 +136,9 @@ def init_gauss_clean3d(target_mean, forward_weight, mask, max_gaussians, init_sp
 
     half_grid = 0.5 * grid_size
     means_xyz = (coords_zyx[:, [2, 1, 0]].astype(np.float32) - half_grid) / half_grid
-    nn_sigma = float(np.mean(cKDTree(means_xyz).query(means_xyz, k=2)[0][:, 1]) * half_grid)
     res_rms_pct = 100.0 * float(jnp.sqrt(jnp.sum((res_final * mask_bool) ** 2)) / jnp.maximum(jnp.sqrt(jnp.sum(res0 ** 2)), 1e-12))
     print(f"{bcolors.OKBLUE}3D-CLEAN init ({n_batches} batches, gain={loop_gain:.2f}, win={win} px): "
-          f"K={len(weights)} | s0={sigma0_px:.2f} px (nn {nn_sigma:.2f} px) | residual RMS={res_rms_pct:.1f}%{bcolors.ENDC}")
+          f"K={len(weights)} | s0={sigma0_px:.2f} px | residual RMS={res_rms_pct:.1f}%{bcolors.ENDC}")
     return {"means": means_xyz, "weights": weights.astype(np.float32)}, float(sigma0_px)
 
 
@@ -138,63 +146,64 @@ def prepare_sharpening_operators(fsc_info, grid_size, sr, power_boost=1.0, max_g
                                  output_gain=0.0, oob_wall=OOB_WALL):
     """Build asymmetric Wiener split operators and parameter-free Multi-Scale SWD missing-cone setup."""
     shell_idx, n_shells = _shell_index(grid_size)
-    shell_np = np.asarray(shell_idx, dtype=np.int32)
-    flat_shell = shell_np.ravel()
-    mult_np = np.asarray(hermitian_multiplicity(grid_size), dtype=np.float64)
-    shells = np.arange(n_shells)
-    shell_sum = lambda arr: np.bincount(flat_shell, weights=arr.ravel(), minlength=n_shells + 1)[:n_shells]
+    flat_shell = shell_idx.ravel()
+    mult = hermitian_multiplicity(grid_size)
+    shells = jnp.arange(n_shells)
+    shell_sum = lambda arr: jax.ops.segment_sum(arr.ravel(), flat_shell, num_segments=n_shells + 1)[:n_shells]
 
-    c2 = np.clip(np.asarray(fsc_info["wiener_c2"], dtype=np.float64), 0.0, 1.0)
-    conf = np.sqrt(c2)
-    env_raw = np.clip(np.asarray(fsc_info["envelope_3d"], dtype=np.float64), 0.0, 1.0)
-    env_raw[0, 0, 0] = 1.0
-    gate = np.asarray(fsc_info["gate"], dtype=np.float64)
-    taper = np.asarray(fsc_info["taper_3d"], dtype=np.float64)
-    taper_best_1d = np.asarray(fsc_info["taper_best_1d"], dtype=np.float64)
+    def cosine_ramp(values, start, end):
+        t = jnp.clip((values - start) / max(float(end - start), 1e-12), 0.0, 1.0)
+        return 0.5 * (1.0 - jnp.cos(jnp.pi * t))
+
+    c2 = jnp.clip(jnp.asarray(fsc_info["wiener_c2"], jnp.float32), 0.0, 1.0)
+    conf = jnp.sqrt(c2)
+    env_raw = jnp.clip(jnp.asarray(fsc_info["envelope_3d"], jnp.float32), 0.0, 1.0).at[0, 0, 0].set(1.0)
+    gate = jnp.asarray(fsc_info["gate"], jnp.float32)
+    taper = jnp.asarray(fsc_info["taper_3d"], jnp.float32)
+    taper_best_1d = jnp.asarray(fsc_info["taper_best_1d"], jnp.float32)
     best_s = int(fsc_info["best_s"])
     low_res_A = float(fsc_info["low_res_A"])
     best_res_A = float(fsc_info["best_res_A"])
 
-    reliable_w = mult_np * (conf >= 0.5)
+    reliable_w = mult * (conf >= 0.5)
     reliable_count = shell_sum(reliable_w)
-    denom_r = np.maximum(reliable_count, 1e-12)
-    inv_env = 1.0 / np.maximum(env_raw, 1e-12)
+    denom_r = jnp.maximum(reliable_count, 1e-12)
+    inv_env = 1.0 / jnp.maximum(env_raw, 1e-12)
 
     valid_s = (shells >= 1) & (shells <= best_s) & (reliable_count > 0)
     alpha = float(np.clip(power_boost, 0.0, 1.5))
     alpha_fit = min(alpha, 1.0)
 
-    gain_score = np.where(valid_s, shell_sum(reliable_w * (conf ** (2.0 - alpha_fit)) * inv_env) / denom_r, -np.inf)
-    peak_s = int(np.argmax(gain_score)) if np.any(valid_s) else 1
+    gain_score = jnp.where(valid_s, shell_sum(reliable_w * (conf ** (2.0 - alpha_fit)) * inv_env) / denom_r, -jnp.inf)
+    peak_s = int(jnp.argmax(gain_score)) if bool(jnp.any(valid_s)) else 1
 
     fit_auto = max_gain is None or max_gain <= 0
-    fit_gain = float(max(1.0, (shell_sum(reliable_w * inv_env) / denom_r)[peak_s])) if fit_auto else float(max_gain)
+    fit_gain = float(max(1.0, float((shell_sum(reliable_w * inv_env) / denom_r)[peak_s]))) if fit_auto else float(
+        max_gain)
 
     out_cap = 1e6 if output_gain <= 0 else float(output_gain)
     eff_fit_gain = min(fit_gain, out_cap)
-    env_fit = (env_raw ** 4 + eff_fit_gain ** -4.0) ** 0.25 if eff_fit_gain > 1.0 else np.ones_like(env_raw)
-    env_out = (env_raw ** 4 + out_cap ** -4.0) ** 0.25 if out_cap > 1.0 else np.ones_like(env_raw)
-    env_fit[0, 0, 0] = env_out[0, 0, 0] = 1.0
+    env_fit = ((env_raw ** 4 + eff_fit_gain ** -4.0) ** 0.25 if eff_fit_gain > 1.0 else jnp.ones_like(env_raw)).at[
+        0, 0, 0].set(1.0)
+    env_out = ((env_raw ** 4 + out_cap ** -4.0) ** 0.25 if out_cap > 1.0 else jnp.ones_like(env_raw)).at[0, 0, 0].set(
+        1.0)
 
     # Asymmetric split operators for iterative residual ||W_fwd * R - W_tgt * T||
-    base_gain = gate * c2 * (np.maximum(conf, 0.5) ** (-alpha)) * taper
-    gain_fit = base_gain / np.maximum(env_fit, 1e-12)
-    gain_out = base_gain / np.maximum(env_out, 1e-12)
-    gain_fit[0, 0, 0] = gain_out[0, 0, 0] = 1.0
+    base_gain = gate * c2 * (jnp.maximum(conf, 0.5) ** (-alpha)) * taper
+    gain_fit = (base_gain / jnp.maximum(env_fit, 1e-12)).at[0, 0, 0].set(1.0)
+    gain_out = (base_gain / jnp.maximum(env_out, 1e-12)).at[0, 0, 0].set(1.0)
 
-    out_ratio = env_out / np.maximum(env_fit, 1e-12)
-    out_ratio[0, 0, 0] = 1.0
-    inband = conf * np.sqrt(gate) * taper
-    forward_w = inband * out_ratio + float(oob_wall) * (1.0 - taper)
-    target_w = inband * gain_fit
-    forward_w[0, 0, 0] = target_w[0, 0, 0] = 1.0
+    out_ratio = (env_out / jnp.maximum(env_fit, 1e-12)).at[0, 0, 0].set(1.0)
+    inband = conf * jnp.sqrt(gate) * taper
+    forward_w = (inband * out_ratio + float(oob_wall) * (1.0 - taper)).at[0, 0, 0].set(1.0)
+    target_w = (inband * gain_fit).at[0, 0, 0].set(1.0)
 
     cap_label = "no cap" if (output_gain <= 0 and fit_auto) else f"{output_gain or max_gain:.0f}x"
     print(f"  3D Wiener (asymmetric split): Guinier [{low_res_A:.1f}-{best_res_A:.1f} A] "
           f"B_iso {fsc_info['b_iso']:.1f} A^2 | C^{2.0 - alpha:.1f}/E "
-          f"(fit cap {eff_fit_gain:.1f}x, out cap: {cap_label}, max {float(np.max(gain_fit)):.1f}x)")
+          f"(fit cap {eff_fit_gain:.1f}x, out cap: {cap_label}, max {float(jnp.max(gain_fit)):.1f}x)")
 
-    # Parameter-free Multi-Scale Directional Sliced Wasserstein setup for missing-cone null space
+    # Band-limited Multi-Scale Directional SWD + per-shell anti-overfill ceiling
     aniso = fsc_info["anisotropy"]
     if aniso["active"]:
         eigvals, eigvecs = np.linalg.eigh(aniso["cov_norm"].astype(np.float64))
@@ -206,25 +215,62 @@ def prepare_sharpening_operators(fsc_info, grid_size, sr, power_boost=1.0, max_g
         w2_raw = max(float(eigvals[2] - eigvals[1]), 1e-6)
         w_e1, w_e2 = w1_raw / (w1_raw + w2_raw), w2_raw / (w1_raw + w2_raw)
 
-        if best_res_A < low_res_A:
-            n_scales = 3 if (low_res_A / best_res_A) >= 1.8 else 2
-            d_scales = np.geomspace(low_res_A, best_res_A, n_scales)
+        # Restrict SWD strictly to the band [null_lo_A -> best_res_A] where (1 - gate) >= 5%
+        low_shell = max(3, int(round((grid_size * sr) / low_res_A)))
+        shell_mult = jnp.maximum(shell_sum(mult), 1.0)
+        miss_frac_shell = shell_sum(mult * (1.0 - gate)) / shell_mult
+        in_search = (shells >= low_shell) & (shells <= best_s) & (miss_frac_shell >= 0.05)
+        null_lo_s = int(jnp.min(jnp.where(in_search, shells, best_s))) if bool(jnp.any(in_search)) else low_shell
+        null_lo_s = min(null_lo_s, max(best_s - 2, 3))
+        null_lo_A = float((grid_size * sr) / max(null_lo_s, 1))
+
+        hp_1d = cosine_ramp(shells.astype(jnp.float32), null_lo_s - 1.5, null_lo_s + 1.5)
+        band_null_1d = hp_1d * taper_best_1d
+        band_null_3d = jnp.append(band_null_1d, 0.0)[shell_idx]
+
+        band_ratio = null_lo_A / max(best_res_A, 1e-6)
+        if band_ratio < 1.4:
+            d_scales = np.array([best_res_A])
+        elif band_ratio < 2.2:
+            d_scales = np.geomspace(0.80 * null_lo_A, best_res_A, 2)
         else:
-            d_scales = np.array([1.5 * best_res_A, best_res_A])
+            d_scales = np.geomspace(0.75 * null_lo_A, best_res_A, 3)
         swd_sigmas = tuple(float(max(d / (2.0 * np.pi * float(sr)), 0.40)) for d in d_scales)
-        taper_best_3d = np.append(taper_best_1d, 0.0)[shell_np]
+
+        # Per-shell upper-bound ceiling (prevents P_miss(s) > P_meas(s) polar hotspots)
+        measured_w = mult * gate * band_null_3d
+        missing_w = mult * (1.0 - gate) * band_null_3d
+        measured_count = shell_sum(measured_w)
+        missing_count = shell_sum(missing_w)
+        valid_shells = ((measured_count >= 16.0) & (missing_count >= 16.0)).astype(jnp.float32)
+        n_valid = int(jnp.sum(valid_shells))
+        mc_cap_active = bool(n_valid >= 1)
+        in_valid = jnp.append(valid_shells, 0.0)[shell_idx] > 0.0
+        cap_voxels_j = jnp.asarray(np.flatnonzero(np.asarray((band_null_3d > 0.0) & in_valid).ravel()), dtype=jnp.int32)
 
         mc_tensors = {
-            "gate": jnp.asarray(gate, dtype=jnp.float32),
-            "taper_best": jnp.asarray(taper_best_3d, dtype=jnp.float32),
+            "gate": gate,
+            "band_null": band_null_3d,
             "u_miss": jnp.asarray(u_miss, dtype=jnp.float32),
             "e1": jnp.asarray(e1, dtype=jnp.float32),
             "e2": jnp.asarray(e2, dtype=jnp.float32),
             "w_e1": jnp.float32(w_e1),
             "w_e2": jnp.float32(w_e2),
+            "cap_voxels": cap_voxels_j,
+            "cap_shell": flat_shell[cap_voxels_j],
+            "measured_w": measured_w.ravel()[cap_voxels_j],
+            "missing_w": missing_w.ravel()[cap_voxels_j],
+            "measured_count": measured_count,
+            "missing_count": missing_count,
+            "valid_shells": valid_shells,
+            "n_valid_shells": jnp.float32(max(n_valid, 1)),
         }
         mc_info = {
             "hinge_lo_A": low_res_A,
+            "null_lo_A": null_lo_A,
+            "n_shells": int(n_shells),
+            "mc_cap_active": mc_cap_active,
+            "n_cap_shells": n_valid,
             "swd_sigmas": swd_sigmas,
             "d_scales_A": tuple(float(d) for d in d_scales),
             "w_ref": (w_e1, w_e2),
@@ -237,11 +283,11 @@ def prepare_sharpening_operators(fsc_info, grid_size, sr, power_boost=1.0, max_g
         mc_tensors, mc_info = None, None
 
     return {
-        "forward_weight": jnp.asarray(forward_w, jnp.float32),
-        "target_weight": jnp.asarray(target_w, jnp.float32),
-        "gain_out": jnp.asarray(gain_out, jnp.float32),
+        "forward_weight": forward_w,
+        "target_weight": target_w,
+        "gain_out": gain_out,
         "gate": fsc_info["gate"],
-        "taper_3d": jnp.asarray(taper, jnp.float32),
+        "taper_3d": taper,
         "wiener_c2": fsc_info["wiener_c2"],
         "res_A": fsc_info["res_A"],
         "best_res_A": best_res_A,
@@ -269,9 +315,9 @@ def half_map_gradient(graphdef, state, half_data, data, smooth_weight):
     return nnx.grad(half_loss_fn)(model)
 
 
-@partial(jax.jit, static_argnames=("mode", "use_missing_cone", "swd_sigmas"))
+@partial(jax.jit, static_argnames=("mode", "use_missing_cone", "use_mc_cap", "swd_sigmas", "n_shells"))
 def sharpening_step_volume(graphdef, state, data, loss_weights, sigma_bounds, sigma_grad_scales,
-                           mode="step", use_missing_cone=False, swd_sigmas=()):
+                           mode="step", use_missing_cone=False, use_mc_cap=False, swd_sigmas=(), n_shells=1):
     """mode='step' updates parameters; mode='aux' returns raw loss terms for recalibration."""
     model, optimizer = nnx.merge(graphdef, state)
     mask = data["mask"]
@@ -292,38 +338,60 @@ def sharpening_step_volume(graphdef, state, data, loss_weights, sigma_bounds, si
         residual_ft = jnp.fft.rfftn(residual)
         raw_smooth = jnp.sum(data["smooth_grad_weight"] * (residual_ft.real ** 2 + residual_ft.imag ** 2)) / active_voxels
 
-        # Missing-cone null-space prior: parameter-free Multi-Scale Directional Sliced Wasserstein (W2)
+        # Missing-cone null-space prior: band-limited SWD + per-shell upper power cap (1 - gate only)
         if use_missing_cone:
             mc = data["missing_cone"]
             ft_null = jax.lax.stop_gradient(recon_ft * mc["gate"]) + recon_ft * (1.0 - mc["gate"])
-            ft_tapered = ft_null * mc["taper_best"]
+            ft_tapered = ft_null * mc["band_null"]
 
             fz = jnp.fft.fftfreq(grid_size)[:, None, None]
             fy = jnp.fft.fftfreq(grid_size)[None, :, None]
             fx = jnp.fft.rfftfreq(grid_size)[None, None, :]
             k_sq = fz ** 2 + fy ** 2 + fx ** 2
-            k_miss = fz * mc["u_miss"][0] + fy * mc["u_miss"][1] + fx * mc["u_miss"][2]
-            k_e1 = fz * mc["e1"][0] + fy * mc["e1"][1] + fx * mc["e1"][2]
-            k_e2 = fz * mc["e2"][0] + fy * mc["e2"][1] + fx * mc["e2"][2]
-            mask_idx = mc["mask_idx"]
 
-            def sorted_dir_mag(ft_b, k_proj):
-                d_ft = jax.lax.complex(-k_proj * ft_b.imag, k_proj * ft_b.real)
-                d_vol = jnp.fft.irfftn(d_ft, s=mask.shape).ravel()[mask_idx]
-                return jnp.sort(jnp.sqrt(d_vol ** 2 + 1e-12))
+            iz, iy, ix = mc["mask_zyx"][:, 0], mc["mask_zyx"][:, 1], mc["mask_zyx"][:, 2]
+            zp1, zm1, zp2, zm2 = (iz + 1) % grid_size, (iz - 1) % grid_size, (iz + 2) % grid_size, (iz - 2) % grid_size
+            yp1, ym1, yp2, ym2 = (iy + 1) % grid_size, (iy - 1) % grid_size, (iy + 2) % grid_size, (iy - 2) % grid_size
+            xp1, xm1, xp2, xm2 = (ix + 1) % grid_size, (ix - 1) % grid_size, (ix + 2) % grid_size, (ix - 2) % grid_size
 
             swd_sum = jnp.float32(0.0)
             for sigma_b in swd_sigmas:
                 ft_b = ft_tapered * jnp.exp((-2.0 * (jnp.pi ** 2) * (sigma_b ** 2)) * k_sq)
-                q_miss = sorted_dir_mag(ft_b, k_miss)
-                q_e1 = sorted_dir_mag(ft_b, k_e1)
-                q_e2 = sorted_dir_mag(ft_b, k_e2)
-                q_ref = jax.lax.stop_gradient(mc["w_e1"] * q_e1 + mc["w_e2"] * q_e2)
+                v_b = jnp.fft.irfftn(ft_b, s=mask.shape)
+                dz = (-v_b[zp2, iy, ix] + 8.0 * v_b[zp1, iy, ix] - 8.0 * v_b[zm1, iy, ix] + v_b[zm2, iy, ix]) / 12.0
+                dy = (-v_b[iz, yp2, ix] + 8.0 * v_b[iz, yp1, ix] - 8.0 * v_b[iz, ym1, ix] + v_b[iz, ym2, ix]) / 12.0
+                dx = (-v_b[iz, iy, xp2] + 8.0 * v_b[iz, iy, xp1] - 8.0 * v_b[iz, iy, xm1] + v_b[iz, iy, xm2]) / 12.0
+
+                def sorted_dir(u):
+                    d = u[0] * dz + u[1] * dy + u[2] * dx
+                    return jnp.sort(jnp.sqrt(d ** 2 + 1e-12))
+
+                q_miss = sorted_dir(mc["u_miss"])
+                q_ref = jax.lax.stop_gradient(mc["w_e1"] * sorted_dir(mc["e1"]) + mc["w_e2"] * sorted_dir(mc["e2"]))
                 scale_ref = jnp.mean(q_ref ** 2) + 1e-12
                 swd_sum = swd_sum + jnp.mean((q_miss - q_ref) ** 2) / scale_ref
-            raw_mc = swd_sum / float(len(swd_sigmas))
+            swd = swd_sum / float(len(swd_sigmas))
+
+            if use_mc_cap:
+                ft_cap = ft_null.ravel()[mc["cap_voxels"]]
+                pwr_cap = ft_cap.real ** 2 + ft_cap.imag ** 2
+                p_meas = jax.lax.stop_gradient(
+                    jax.ops.segment_sum(mc["measured_w"] * pwr_cap, mc["cap_shell"], num_segments=n_shells)
+                    / jnp.maximum(mc["measured_count"], 1.0)
+                )
+                p_miss = (
+                    jax.ops.segment_sum(mc["missing_w"] * pwr_cap, mc["cap_shell"], num_segments=n_shells)
+                    / jnp.maximum(mc["missing_count"], 1.0)
+                )
+                eps_cap = 1e-4 * p_meas + 1e-12
+                excess = nnx.relu(jnp.log(p_miss + eps_cap) - jnp.log(p_meas + eps_cap))
+                excess_sq = mc["valid_shells"] * (excess ** 2)
+                mc_cap = jnp.sum(excess_sq) / mc["n_valid_shells"] + 0.5 * jnp.max(excess_sq)
+            else:
+                mc_cap = jnp.float32(0.0)
+            raw_mc = swd + 2.0 * mc_cap
         else:
-            raw_mc = jnp.float32(0.0)
+            swd = mc_cap = raw_mc = jnp.float32(0.0)
 
         raw_bound = jnp.mean(nnx.relu(jnp.abs(m.means.get_value()) - data["bound_limit"][None, :]) ** 2)
         sigmas = m.get_sigmas(clip=False)
@@ -338,7 +406,7 @@ def sharpening_step_volume(graphdef, state, data, loss_weights, sigma_bounds, si
         )
         aux = {
             "recon": recon_loss, "l2_data": l2_data,
-            "smooth": raw_smooth, "mc": raw_mc,
+            "smooth": raw_smooth, "mc": raw_mc, "mc_swd": swd, "mc_cap": mc_cap,
             "bound": raw_bound, "sigma": raw_sigma,
         }
         return total_loss, aux
@@ -573,13 +641,20 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
     # Missing-cone Multi-Scale SWD setup
     mc_tensors_raw, mc_info = deconv["mc_tensors"], deconv["mc_info"]
     mc_active = mc_tensors_raw is not None
+    mc_cap_active = bool(mc_active and mc_info["mc_cap_active"])
+    n_shells = mc_info["n_shells"] if mc_active else 1
     if mc_active:
-        mc_tensors = {**mc_tensors_raw, "mask_idx": jnp.asarray(np.flatnonzero(inside), dtype=jnp.int32)}
+        mask_coords = np.argwhere(inside).astype(np.int32)
+        if len(mask_coords) > 32768:
+            sel = np.random.default_rng(42).choice(len(mask_coords), size=32768, replace=False)
+            mask_coords = mask_coords[sel]
+        mc_tensors = {**mc_tensors_raw, "mask_zyx": jnp.asarray(mask_coords, dtype=jnp.int32)}
         swd_sigmas_active = mc_info["swd_sigmas"]
         scales_str = "/".join(f"{d:.1f}" for d in mc_info["d_scales_A"])
-        print(f"{bcolors.OKBLUE}Missing-cone recovery (Multi-Scale SWD 1D): axis (z,y,x)={np.round(mc_info['missing_axis_zyx'], 2)} "
-              f"| miss {mc_info['missing_fraction']:.1%} | gate u/v={mc_info['gate_missing']:.2f}/{mc_info['gate_ref']:.2f} "
-              f"| scales [{scales_str}] A | ref weights ({mc_info['w_ref'][0]:.2f}, {mc_info['w_ref'][1]:.2f}){bcolors.ENDC}")
+        print(
+            f"{bcolors.OKBLUE}Missing-cone recovery (Band-limited SWD + cap): axis (z,y,x)={np.round(mc_info['missing_axis_zyx'], 2)} "
+            f"| miss {mc_info['missing_fraction']:.1%} | null band [{mc_info['null_lo_A']:.1f}-{deconv['best_res_A']:.1f} A] "
+            f"| scales [{scales_str}] A | cap {mc_info['n_cap_shells']} shells{bcolors.ENDC}")
     else:
         mc_tensors = None
         swd_sigmas_active = ()
@@ -618,7 +693,9 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
             is_densify = (i > 0 and i % n_iterations == 0 and i <= densify_stop)
             sigma_bounds = sigma_bounds_warmup if i < freeze_steps else sigma_bounds_free
             use_missing_cone = mc_active and (i >= mc_start)
+            use_mc_cap = mc_cap_active and use_missing_cone
             swd_sigmas = swd_sigmas_active if use_missing_cone else ()
+
             sigma_grad_scales = (
                 zero_f32 if (local_sigma and i > densify_stop) else one_f32,
                 zero_f32 if (local_sigma and (i < freeze_steps or i > densify_stop)) else one_f32,
@@ -673,14 +750,16 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
             if need_full_cal or need_mc_cal:
                 aux_cal = sharpening_step_volume(
                     graphdef, state, data, loss_weights, sigma_bounds, sigma_grad_scales,
-                    mode="aux", use_missing_cone=use_missing_cone, swd_sigmas=swd_sigmas,
+                    mode="aux", use_missing_cone=use_missing_cone, use_mc_cap=use_mc_cap,
+                    swd_sigmas=swd_sigmas, n_shells=n_shells,
                 )
                 new_weights = recalibrate_weights(aux_cal, use_missing_cone)
                 loss_weights = new_weights if need_full_cal else {**loss_weights, "mc": new_weights["mc"]}
 
             loss_val, aux, grads, state = sharpening_step_volume(
                 graphdef, state, data, loss_weights, sigma_bounds, sigma_grad_scales,
-                mode="step", use_missing_cone=use_missing_cone, swd_sigmas=swd_sigmas,
+                mode="step", use_missing_cone=use_missing_cone, use_mc_cap=use_mc_cap,
+                swd_sigmas=swd_sigmas, n_shells=n_shells,
             )
 
             if i % log_every == 0 or is_densify or i == max_iterations - 1:
@@ -688,7 +767,7 @@ def sharp_volume(consensus_vol, half1_vol, half2_vol, deconv, mask=None, l1_weig
                 sig_str = f"{float(jax.nn.softplus(m_log.sigma_param.get_value())[0]):.3f}"
                 if local_sigma:
                     sig_str += f" loc {sigma_summary(m_log.get_sigmas(clip=True))}"
-                mc_str = f" | SWD: {float(aux['mc']):.4f}" if use_missing_cone else ""
+                mc_str = f" | SWD: {float(aux['mc_swd']):.4f} cap: {float(aux['mc_cap']):.4f}" if use_missing_cone else ""
                 pbar.set_postfix_str(
                     f"| Tot: {float(loss_val):.5f} | K: {current_k:04d} | sig: {sig_str} "
                     f"| REC: {float(aux['recon']):.5f} | SMO: {float(loss_weights['smooth'] * aux['smooth']):.5f}{mc_str} "
@@ -717,7 +796,7 @@ def main():
     parser.add_argument("--half_map_2", type=str, required=True)
     parser.add_argument("--sr", type=float, required=True)
     parser.add_argument("--l1_weight", required=False, type=float, default=0.2)
-    parser.add_argument("--power_boost", required=False, type=float, default=3.0)
+    parser.add_argument("--power_boost", required=False, type=float, default=5.0)
     parser.add_argument("--output_gain", required=False, type=float, default=0.0,
                         help="gain of the Gaussian model (fit stays at fit_gain); 0 = no cap")
     parser.add_argument("--max_iterations", required=False, type=int, default=10000)

@@ -123,8 +123,9 @@ def _directional_shell_fsc(ft1, ft2, dirs, shell_idx, mult, n_shells, grid_size,
 
 @partial(jax.jit, static_argnames=("n_shells", "grid_size"))
 def _fit_guinier_envelope(cross_powers, fsc_curves, n_shells, grid_size, sr,
-                          res_thresh=0.143, low_res=10.0, n_iter=6):
-    """Robust Huber-IRLS Guinier B-factor fit per cone from Re(F1 * F2*)."""
+                          res_thresh=0.143, low_res=10.0, n_iter=6, dir_floor=0.25):
+    """Empirical 3D anisotropic envelope E_total(d, s) = E_rad(s) * E_dir(d, s) from unbiased Re(F1 * F2*).
+    Inverts both radial B-factor blur and non-Gaussian directional MAP damping inside the measured band."""
     shells = jnp.arange(n_shells)
     freq = shells / (grid_size * sr)
     freq_sq = freq ** 2
@@ -143,14 +144,38 @@ def _fit_guinier_envelope(cross_powers, fsc_curves, n_shells, grid_size, sr,
             res = jnp.abs(log_p - (slope * freq_sq + (my - slope * mx)))
             mad = jnp.maximum(1.4826 * jnp.nan_to_num(jnp.nanmedian(jnp.where(valid, res, jnp.nan)), nan=0.05), 0.05)
             w = bw / jnp.maximum(res / (1.345 * mad), 1.0)
-        return jnp.clip(-2.0 * slope, 0.0, 400.0), cut / (grid_size * sr), jnp.sum(valid) >= 4
+        return jnp.clip(-2.0 * slope, 0.0, 400.0), cut, jnp.sum(valid) >= 4
 
-    bf, fcap, ok = jax.vmap(fit_cone)(cross_powers, fsc_curves)
+    bf, cut_s, ok = jax.vmap(fit_cone)(cross_powers, fsc_curves)
     med_b = jnp.nan_to_num(jnp.nanmedian(jnp.where(ok, bf, jnp.nan)), nan=0.0)
-    med_f = jnp.nan_to_num(jnp.nanmedian(jnp.where(ok, fcap, jnp.nan)), nan=freq[-1])
+    med_cut = jnp.rint(jnp.nan_to_num(jnp.nanmedian(jnp.where(ok, cut_s.astype(jnp.float32), jnp.nan)), nan=float(n_shells - 1))).astype(jnp.int32)
     bf = jnp.where(ok, jnp.clip(bf, 0.0, jnp.maximum(2.0 * med_b, 250.0)), med_b)
-    fcap = jnp.where(ok, fcap, med_f)
-    env = jnp.exp(-0.25 * bf[:, None] * (jnp.minimum(freq[None, :], fcap[:, None]) ** 2)).at[:, 0].set(1.0)
+    cut_s = jnp.clip(jnp.where(ok, cut_s, med_cut), min_s, n_shells - 1)
+    fcap = cut_s / (grid_size * sr)
+
+    # Smooth unbiased cross-power radially to suppress per-shell variance
+    k_sm = jnp.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=jnp.float32)
+    cp_sm = jax.vmap(lambda c: jnp.convolve(jnp.pad(jnp.maximum(c, 0.0), (2, 2), mode="edge"), k_sm, mode="valid"))(cross_powers)
+
+    # Best-measured directional reference power per shell (top cones by FSC)
+    fsc_max = jnp.max(fsc_curves, axis=0, keepdims=True)
+    is_ref = (fsc_curves >= jnp.maximum(0.85 * fsc_max, res_thresh)) & (cp_sm > 1e-12)
+    cp_ref = jnp.nan_to_num(jnp.nanmedian(jnp.where(is_ref, cp_sm, jnp.nan), axis=0), nan=0.0)
+
+    # Radial Guinier B-factor from the well-measured reference directions (avoids double-counting anisotropy)
+    b_ref_raw, _, ok_ref = fit_cone(cp_ref, fsc_max[0])
+    b_ref = jnp.where(ok_ref, b_ref_raw, med_b)
+    env_rad = jnp.exp(-0.25 * b_ref * (jnp.minimum(freq[None, :], fcap[:, None]) ** 2))
+
+    # Empirical directional attenuation E_dir(d, s) = sqrt(cp_d / cp_ref), ramped from 16 A -> 8 A & frozen at cut_s
+    res_s = (grid_size * sr) / jnp.maximum(shells.astype(jnp.float32), 1.0)
+    w_aniso = 0.5 * (1.0 - jnp.cos(jnp.pi * jnp.clip((16.0 - res_s) / 8.0, 0.0, 1.0)))
+    raw_dir = jnp.where(cp_ref[None, :] > 1e-12, jnp.sqrt(cp_sm / jnp.maximum(cp_ref[None, :], 1e-12)), 1.0)
+    e_dir_raw = jnp.clip(raw_dir, dir_floor, 1.0) ** w_aniso[None, :]
+    e_dir_at_cut = jnp.take_along_axis(e_dir_raw, cut_s[:, None], axis=1)
+    e_dir = jnp.where(shells[None, :] <= cut_s[:, None], e_dir_raw, e_dir_at_cut)
+
+    env = (env_rad * e_dir).at[:, 0].set(1.0)
     return env, bf
 
 
@@ -221,43 +246,50 @@ def fsc_noise_floor(fsc_3d, sr=None, resolution=None):
 def save_fourier_3dfsc(fourier_weight, output_path="3dfsc.mrc"):
     """Expand an rfftn half-spectrum to the full cube via Hermitian symmetry and save it centered."""
     print(f"{bcolors.OKBLUE}Saving Centered 3D-FSC Spectrum...{bcolors.ENDC}")
-    half = np.asarray(fourier_weight, dtype=np.float32)
+    half = jnp.asarray(fourier_weight, dtype=jnp.float32)
     n = half.shape[0]
-    neg = (-np.arange(n)) % n
-    full = np.concatenate([half, half[np.ix_(neg, neg, n - np.arange(n // 2 + 1, n))]], axis=2)
-    ImageHandler().write(np.fft.fftshift(full).astype(np.float32), output_path, overwrite=True)
+    neg = (-jnp.arange(n)) % n
+    conj_half = half[neg][:, neg][:, :, n - jnp.arange(n // 2 + 1, n)]
+    full = jnp.fft.fftshift(jnp.concatenate([half, conj_half], axis=2))
+    ImageHandler().write(np.asarray(full, dtype=np.float32), output_path, overwrite=True)
 
 
-def _analyze_anisotropy(grid_size, sr, shell_np, mult_np, gate, taper_best_1d, low_res_A=10.0):
-    """Pure directional anisotropy / missing-cone diagnostic from the 3D confidence gate."""
-    n_shells = grid_size // 2 + 1
-    shells = np.arange(n_shells)
-    _, unit_k = _rfft_unit_dirs(grid_size, as_jax=False)
+@partial(jax.jit, static_argnames=("grid_size",))
+def _analyze_anisotropy_gpu(grid_size, sr, shell_idx, mult, gate, taper_best_1d, low_res_A):
+    shells = jnp.arange(grid_size // 2 + 1, dtype=jnp.float32)
+    _, unit_k = _rfft_unit_dirs(grid_size, as_jax=True)
 
-    det_lo = max(3, int(round((grid_size * sr) / float(low_res_A))))
-    det_bp = np.append(_cosine_ramp(shells, det_lo - 1.0, det_lo + 1.0) * taper_best_1d, 0.0)[shell_np]
-    miss_w = mult_np * (1.0 - gate) * det_bp
-    miss_frac = float(np.sum(miss_w) / max(np.sum(mult_np * det_bp), 1.0))
+    det_lo = jnp.maximum(3.0, jnp.round((grid_size * sr) / low_res_A))
+    ramp = 0.5 * (1.0 - jnp.cos(jnp.pi * jnp.clip((shells - (det_lo - 1.0)) / 2.0, 0.0, 1.0)))
+    det_bp = jnp.append(ramp * taper_best_1d, 0.0)[shell_idx]
 
-    cov = np.array([[float(np.sum(miss_w * unit_k[r] * unit_k[c])) for c in range(3)] for r in range(3)])
-    cov_norm = (cov / max(float(np.trace(cov)), 1e-12)).astype(np.float32)
-    _, eigvecs = np.linalg.eigh(cov_norm.astype(np.float64))
+    miss_w = mult * (1.0 - gate) * det_bp
+    miss_frac = jnp.sum(miss_w) / jnp.maximum(jnp.sum(mult * det_bp), 1.0)
+    cov = jnp.array([[jnp.sum(miss_w * unit_k[r] * unit_k[c]) for c in range(3)] for r in range(3)])
+    cov_norm = cov / jnp.maximum(jnp.trace(cov), 1e-12)
+    _, eigvecs = jnp.linalg.eigh(cov_norm)
     ax_miss, ax_r1, ax_r2 = eigvecs[:, 2], eigvecs[:, 1], eigvecs[:, 0]
 
     def _mean_gate(ax):
-        aw = mult_np * det_bp * (np.abs(unit_k[0] * ax[0] + unit_k[1] * ax[1] + unit_k[2] * ax[2]) >= 0.85)
-        return float(np.sum(aw * gate) / max(np.sum(aw), 1e-12))
+        aw = mult * det_bp * (jnp.abs(unit_k[0] * ax[0] + unit_k[1] * ax[1] + unit_k[2] * ax[2]) >= 0.85)
+        return jnp.sum(aw * gate) / jnp.maximum(jnp.sum(aw), 1e-12)
 
-    g_miss, g_r1, g_r2 = _mean_gate(ax_miss), _mean_gate(ax_r1), _mean_gate(ax_r2)
+    return miss_frac, cov_norm, ax_miss, _mean_gate(ax_miss), _mean_gate(ax_r1), _mean_gate(ax_r2)
+
+
+def _analyze_anisotropy(grid_size, sr, shell_idx, mult, gate, taper_best_1d, low_res_A=10.0):
+    miss_frac, cov_norm, ax_miss, g_miss, g_r1, g_r2 = _analyze_anisotropy_gpu(
+        grid_size, float(sr), jnp.asarray(shell_idx), jnp.asarray(mult, jnp.float32),
+        jnp.asarray(gate, jnp.float32), jnp.asarray(taper_best_1d, jnp.float32), float(low_res_A),
+    )
+    miss_frac, g_miss, g_r1, g_r2 = float(miss_frac), float(g_miss), float(g_r1), float(g_r2)
     g_ref = 0.5 * (g_r1 + g_r2) if g_r1 >= 0.75 * g_r2 else g_r2
     is_active = bool((miss_frac >= 0.05) and (g_r2 > 0.25) and (g_miss < 0.75 * g_r2))
     return {
-        "active": is_active,
-        "missing_fraction": miss_frac,
-        "gate_missing": g_miss,
-        "gate_ref": g_ref,
-        "missing_axis_zyx": ax_miss.astype(np.float32),
-        "cov_norm": cov_norm,
+        "active": is_active, "missing_fraction": miss_frac,
+        "gate_missing": g_miss, "gate_ref": g_ref,
+        "missing_axis_zyx": np.asarray(ax_miss, dtype=np.float32),
+        "cov_norm": np.asarray(cov_norm, dtype=np.float32),
     }
 
 
@@ -600,7 +632,7 @@ def plot_3dfsc_and_cone_fill(input_vol, output_vol, deconv, sr, output_png, mask
 
     # --- Build 3-row figure ---
     fig = plt.figure(figsize=(16.5, 13.8), dpi=150)
-    gs = GridSpec(3, 6, figure=fig, height_ratios=[1.0, 0.88, 1.05], hspace=0.34, wspace=0.45)
+    gs = GridSpec(3, 6, figure=fig, height_ratios=[1.0, 0.88, 1.05], hspace=0.34, wspace=0.62)
 
     rel_norm = TwoSlopeNorm(vmin=0.0, vcenter=1.0, vmax=1.5)
     cmap_rel = plt.get_cmap("RdBu_r").copy()
