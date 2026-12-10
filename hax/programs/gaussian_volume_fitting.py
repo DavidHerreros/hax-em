@@ -679,6 +679,8 @@ def adapt_gaussians(model, grads, grad_threshold, prune_threshold, lr=None, opti
 
     return new_optimizer
 
+
+# Define Loss Function for NNX
 @partial(jax.jit, static_argnames=("update", "min_sigma"))
 def training_step_volume(graphdef, state, target, update=True, min_sigma=0.0):
     model, optimizer = nnx.merge(graphdef, state)
@@ -1323,108 +1325,99 @@ def fit_volume_adaptive(target_vol, mask, sr, resolution=None, shell_error_tol=0
             positions = positions[keep]
             weights = weights[keep] * (float(n_current) / float(n_next))
 
-    # Grain dataset
-    generator.prepare_grain_array_record(mmap_output_dir=mmap_output_dir, preShuffle=False, num_workers=4,
-                                         precision=np.float16, group_size=1, shard_size=10000)
-    data_loader = generator.return_grain_dataset(batch_size=batch_size, shuffle="global",
-                                                 num_epochs=None, num_workers=8, num_threads=1)
-    steps_per_epoch = int(len(generator.md) / batch_size)
+    if best_pass is not None:
+        positions, weights, sigma, d_fit, _ = best_pass
+    else:
+        positions, weights, sigma, d_fit, _ = best_any
+        print(f"{bcolors.WARNING}  No count reached {goal:.2f} A; keeping the best "
+              f"({d_fit:.2f} A).{bcolors.ENDC}")
 
-    # Init Optimizer (nnx.Optimizer automatically tracks model params)
-    optimizer = nnx.Optimizer(model, optax.adamw(learning_rate), wrt=nnx.Param)
-
-    loss_history = []
-    k_history = []
-
-    print(f"\n{bcolors.OKCYAN}###### Starting Adaptive Grid Fit on {grid_size}^3 volume... ######{bcolors.ENDC}")
-
-    graphdef, state = nnx.split((model, optimizer))
-
-    pbar = tqdm(range(2 * steps_per_epoch), desc="Fitting volume", file=sys.stdout, ascii=" >=", colour="green",
-                bar_format="{l_bar}{bar:10}{r_bar}{bar:-10b}")
-    with closing(iter(data_loader)) as iter_data_loader:
-        for i in pbar:
-            (x, labels) = next(iter_data_loader)
-            # --- TRAIN STEP ---
-            projection_parameters = {"euler_angles": md_columns["euler_angles"][labels],
-                                     "shifts": md_columns["shifts"][labels]}
-            if "ctfDefocusU" in md_columns.keys():
-                ctf_parameters = {"ctfDefocusU": md_columns["ctfDefocusU"][labels],
-                                  "ctfDefocusV": md_columns["ctfDefocusV"][labels],
-                                  "ctfDefocusAngle": md_columns["ctfDefocusAngle"][labels],
-                                  "ctfSphericalAberration": md_columns["ctfSphericalAberration"][labels],
-                                  "ctfVoltage": md_columns["ctfVoltage"][labels],
-                                  "sr": sr}
-                projection_parameters = dict(projection_parameters, **ctf_parameters)
-
-            if i % densify_interval == 0:
-                sigma_reg_strength = get_cosine_reg_strength(i, 2 * steps_per_epoch, 0.0, 0.01)
-
-            loss_val, grads, state = training_step_images(graphdef, state, x[..., 0], projection_parameters, sigma_reg_strength, update=True)
-
-            model, _ = nnx.merge(graphdef, state)
-            loss_history.append(loss_val)
-            k_history.append(model.means.get_value().shape[0])
-            s = jnp.maximum(float(nnx.relu(model.sigma_param.get_value())[0]), 1.0)
-
-            # Progress bar update  (TQDM)
-            if len(loss_history) > 1000:
-                pbar.set_postfix_str(f"| Loss: {sum(loss_history[-1000:]) / 1000:.6f} | K: {model.means.get_value().shape[0]:04d} | Sigma: {s:.3f}")
+    # ---- final prune ----------------------------------------------------------------
+    # "Minimum number of Gaussians" is not only about where the growth loop stopped: within
+    # a given N some points end up carrying nothing. Drop those and re-measure, keeping the
+    # prune only if it cost no resolution. sigma is deliberately NOT re-derived from the
+    # smaller count -- the surviving points sit where they were, so the spacing that matters
+    # is unchanged and re-deriving would widen the splats for no reason.
+    positive = weights[weights > 0]
+    if prune_rel_threshold > 0 and positive.size > 0:
+        keep = weights > prune_rel_threshold * float(np.median(positive))
+        if 0 < int(keep.sum()) < weights.shape[0]:
+            p_pruned, w_pruned = positions[keep], weights[keep]
+            render_p = _render_cloud(grid_size, p_pruned, w_pruned, sigma)
+            err_p, power_p = shell_relative_error(render_p, target_norm, mask=mask_bool)
+            d_pruned, _ = shell_resolution(err_p, power_p, grid_size, sr,
+                                           threshold=shell_error_tol, ascending_is_bad=True)
+            if d_pruned <= d_fit + 1e-6:
+                print(f"{bcolors.OKGREEN}  Prune: {weights.shape[0]} -> {int(keep.sum())} Gaussians "
+                      f"at the same {d_pruned:.2f} A.{bcolors.ENDC}")
+                positions, weights, d_fit = p_pruned, w_pruned, d_pruned
             else:
-                pbar.set_postfix_str(f"| Loss: {sum(loss_history) / len(loss_history):.6f} | K: {model.means.get_value().shape[0]:04d} | Sigma: {s:.3f}")
+                print(f"{bcolors.WARNING}  Prune rejected: it would cost resolution "
+                      f"({d_pruned:.2f} A vs {d_fit:.2f} A).{bcolors.ENDC}")
 
-            # --- ADAPTIVE STEP ---
-            if i > 0 and i % densify_interval == 0:
-                # We pass the optimizer because we might need to replace it
-                # lr = get_cosine_reg_strength(i, len_dataset // 3, learning_rate, 0.001)
+    # Undo the normalization: exact, because the render is linear in the weights.
+    weights = weights * signal_std
 
-                # Prune threshold
-                corner_slice = x[:, :10, :10]
-                prune_threshold = jnp.mean(corner_slice) + (2.0 * jnp.std(corner_slice))
-
-                model, optimizer = nnx.merge(graphdef, state)
-                optimizer = adapt_gaussians(model, grads, lr=learning_rate, grad_threshold=grad_threshold, prune_threshold=0.1 * prune_threshold)
-                graphdef, state = nnx.split((model, optimizer))
-
-            # --- SAVE PARTIAL ---
-            if i % (densify_interval // 10 - 1) == 0 and save_partial:
-                path = os.path.dirname(md_path)
-                partial_volume = splat_volume(graphdef, state)
-                ImageHandler().write(partial_volume, os.path.join(path, "volume_gmm.mrc"))
-
-    model, _ = nnx.merge(graphdef, state)
-
-    # FINAL PRUNING
-    means = model.means.get_value()
-    weights = model.weights.get_value()
-
-    # Prune threshold
-    corner_slice = x[:, :10, :10]
-    prune_threshold = jnp.mean(corner_slice) + (2.0 * jnp.std(corner_slice))
-
-    # Pruning mask
-    actual_weights = nnx.relu(weights)
-    keep_mask = actual_weights > prune_threshold
-    cc_mask = get_outlier_mask(means[keep_mask])
-
-    # Filter arrays
-    means = means[keep_mask][cc_mask]
-    weights = weights[keep_mask][cc_mask]
-
-    # Set final means and weights
-    model.means = nnx.Param(means)
-    model.weights = nnx.Param(weights)
-    model.sigma_param = nnx.Param(jnp.maximum(model.sigma_param.get_value(), 1.0))
-
-    # Update config file
+    model = _build_fixed_width_model(grid_size, positions, weights, sigma)
     model.update_config()
 
-    return model, k_history, loss_history
+    print(f"{bcolors.OKGREEN}Adaptive fit done: {positions.shape[0]} Gaussians, sigma = {sigma:.2f} px "
+          f"({sigma * sr:.2f} A), reproducing the reference to {d_fit:.2f} A "
+          f"(per-shell amplitude error <= {shell_error_tol:.0%}).{bcolors.ENDC}")
+
+    return model, {"history": history, "n_gaussians": int(positions.shape[0]), "sigma": float(sigma),
+                   "resolution": d_fit, "shell_error_tol": float(shell_error_tol),
+                   "goal": goal, "signal_std": signal_std}
 
 
-def adjust_weights_to_images(model, md_path, mmap_output_dir, sr, batch_size=256, learning_rate=0.01, num_epochs=3, is_global=False, ctf_type="apply"):
-    # Prepare metadata
-    generator = MetaDataGenerator(md_path)
+def _build_projection_parameters(md_columns, labels, sr, ctf_type):
+    projection_parameters = {"euler_angles": md_columns["euler_angles"][labels],
+                             "shifts": md_columns["shifts"][labels]}
+    if ctf_type in ["apply", "wiener", "squared", "precorrect", "premultiplied"]:
+        ctf_parameters = {"ctfDefocusU": md_columns["ctfDefocusU"][labels],
+                          "ctfDefocusV": md_columns["ctfDefocusV"][labels],
+                          "ctfDefocusAngle": md_columns["ctfDefocusAngle"][labels],
+                          "ctfSphericalAberration": md_columns["ctfSphericalAberration"][labels],
+                          "ctfVoltage": md_columns["ctfVoltage"][labels],
+                          "sr": sr}
+        if ctf_type == "premultiplied":
+            ctf_parameters["preExposure"] = md_columns["preExposure"][labels]
+            ctf_parameters["ctfScaleFactor"] = md_columns["ctfScaleFactor"][labels]
+        projection_parameters = dict(projection_parameters, **ctf_parameters)
+    return projection_parameters
+
+
+def adjust_weights_to_images(model, md_path, mmap_output_dir, sr, batch_size=256, learning_rate=0.01, num_epochs=3,
+                             is_global=True, ctf_type="apply", max_samples=8192, normalize=False):
+    """Match the contrast of the model's projections to the experimental images.
+
+    Estimates a single positive contrast scale ``a`` (and background ``b``) that best maps the current
+    volume's projections onto the images, then rescales the Gaussian weights by ``a``. Because
+    splatting is *linear* in the weights, ``a * P(V)`` is exactly the projection of the rescaled
+    volume, so this is solved in **closed form**: each image gives an independent regression slope
+    ``a_i = Cov(P_i, T_i) / Var(P_i)``, and the global scale is the *median* of the per-image slopes
+    (robust to junk/outlier particles). This needs a single streaming pass over a subsample of at most
+    ``max_samples`` images -- no optimizer, no epochs -- and is both faster and more accurate than
+    gradient descent on the scalar. ``learning_rate``/``num_epochs``/``is_global`` are ignored and kept
+    only so existing call sites keep working.
+
+    Note on the background ``b``: the image-space offset is a per-image DC/solvent level and is *not*
+    representable in a single shared volume, so it is estimated for diagnostics but not baked into the
+    weights. Adding it to the per-Gaussian amplitudes instead -- which is what the deleted
+    ``fit_weights_to_images`` did -- projects to a mask-shaped blob rather than to a flat DC, so it
+    cannot represent the background it is meant to absorb and distorts the reference in exchange.
+
+    Getting this right matters more than its size suggests: HetSIREN pins the density scale *once*,
+    here, and its training loss carries no global gray level. A reference whose amplitude is wrong by
+    a constant leaves an error the occupancy head can cancel in one cheap direction and the motion
+    head cannot, so the optimizer spends its budget on occupancy and the deformation never forms.
+
+    Returns ``(model, info)`` with ``info`` a diagnostics dict.
+    """
+    # Prepare metadata. Tilt-series metadata has to be opened in tomo mode so the generator
+    # expands the sub-tomogram labels the same way the networks do.
+    isTomo = XmippMetaData(md_path).isTomo
+    generator = MetaDataGenerator(md_path, mode="tomo" if isTomo else None)
     md_columns = extract_columns(generator.md)
 
     # Grain dataset
@@ -1436,75 +1429,50 @@ def adjust_weights_to_images(model, md_path, mmap_output_dir, sr, batch_size=256
         load_to_ram = True
     data_loader = generator.return_grain_dataset(batch_size=batch_size, shuffle="global",
                                                  num_epochs=None, num_workers=8, num_threads=1, load_to_ram=load_to_ram)
-    steps_per_epoch = int(len(generator.md) / batch_size)
 
-    # Global vs local
-    if is_global:
-        model_global_adjustment = GlobalAdjustment()
+    print(f"\n{bcolors.OKCYAN}###### Adjusting gaussian weights to images (Global, closed-form)... ######{bcolors.ENDC}")
 
-        # Init Optimizer (nnx.Optimizer automatically tracks model params)
-        optimizer = nnx.Optimizer(model_global_adjustment, optax.sgd(learning_rate), wrt=nnx.Param)
-        graphdef, state = nnx.split((model_global_adjustment, optimizer))
+    graphdef, state = nnx.split(model)
+    grid_size = model.grid_size
 
-        # Prepare gaussian params
-        means = model.means.get_value()
-        weights = model.weights.get_value()
-        sigma = model.sigma_param.get_value()
-        grid_size = model.grid_size
+    # Only a subsample of images is needed to estimate two global scalars.
+    n_target = min(max_samples, len(generator.md)) if max_samples is not None else len(generator.md)
+    n_steps = max(1, int(np.ceil(n_target / batch_size)))
 
-    else:
-        # Init Optimizer (nnx.Optimizer automatically tracks model params)
-        params_filter = nnx.All(nnx.Param, nnx.PathContains('weights'))
-        optimizer = nnx.Optimizer(model, optax.adamw(learning_rate), wrt=params_filter)
-        graphdef, state = nnx.split((model, optimizer))
-
-    loss_history = []
-
-    if is_global:
-        print(f"\n{bcolors.OKCYAN}###### Adjusting gaussian weights to images (Global version)... ######{bcolors.ENDC}")
-    else:
-        print(f"\n{bcolors.OKCYAN}###### Adjusting gaussian weights to images (Local version)... ######{bcolors.ENDC}")
-
-    pbar = tqdm(range(num_epochs * steps_per_epoch), desc="Adjusting weights", file=sys.stdout, ascii=" >=", colour="green",
+    a_all, var_all, b_all = [], [], []
+    pbar = tqdm(range(n_steps), desc="Fitting contrast", file=sys.stdout, ascii=" >=", colour="green",
                 bar_format="{l_bar}{bar:10}{r_bar}{bar:-10b}")
     with closing(iter(data_loader)) as iter_data_loader:
         for _ in pbar:
             (x, labels) = next(iter_data_loader)
-            # --- TRAIN STEP ---
-            projection_parameters = {"euler_angles": md_columns["euler_angles"][labels],
-                                     "shifts": md_columns["shifts"][labels]}
-            if ctf_type in ["apply", "wiener", "squared", "precorrect"]:
-                ctf_parameters = {"ctfDefocusU": md_columns["ctfDefocusU"][labels],
-                                  "ctfDefocusV": md_columns["ctfDefocusV"][labels],
-                                  "ctfDefocusAngle": md_columns["ctfDefocusAngle"][labels],
-                                  "ctfSphericalAberration": md_columns["ctfSphericalAberration"][labels],
-                                  "ctfVoltage": md_columns["ctfVoltage"][labels],
-                                  "sr": sr}
-                projection_parameters = dict(projection_parameters, **ctf_parameters)
+            x = standard_background_normalize(x) if normalize else x
+            projection_parameters = _build_projection_parameters(md_columns, labels, sr, ctf_type)
+            a, b, var_p = image_affine_stats(graphdef, state, x[..., 0], projection_parameters,
+                                             grid_size=grid_size, ctf_type=ctf_type)
+            a_all.append(np.asarray(a))
+            b_all.append(np.asarray(b))
+            var_all.append(np.asarray(var_p))
 
-            if is_global:
-                loss_val, state = training_step_global_adjustment(graphdef, state, x[..., 0], projection_parameters,
-                                                                  means, weights, sigma, grid_size=grid_size, ctf_type=ctf_type)
-            else:
-                loss_val, state = training_step_local_adjustment(graphdef, state, x[..., 0], projection_parameters, ctf_type=ctf_type)
+    a_all = np.concatenate(a_all)
+    b_all = np.concatenate(b_all)
+    var_all = np.concatenate(var_all)
 
-            loss_history.append(loss_val)
+    # Drop ill-posed images (flat projection) and non-finite slopes before aggregating.
+    valid = np.isfinite(a_all) & np.isfinite(b_all) & (var_all > 1e-8 * np.median(var_all[var_all > 0]))
+    if not np.any(valid):
+        print(f"{bcolors.WARNING}No valid projections to fit contrast; leaving weights unchanged.{bcolors.ENDC}")
+        return model, {"scale": 1.0, "offset": 0.0, "n_used": 0}
 
-            # Progress bar update  (TQDM)
-            if len(loss_history) > 1000:
-                pbar.set_postfix_str(
-                    f"| Loss: {sum(loss_history[-1000:]) / 1000:.6f}")
-            else:
-                pbar.set_postfix_str(
-                    f"| Loss: {sum(loss_history) / len(loss_history):.6f}")
+    scale = float(np.median(a_all[valid]))
+    offset = float(np.median(b_all[valid]))
+    scale = max(scale, 0.0)  # contrast is non-negative (matches the previous relu on a)
 
-    if is_global:
-        model_global_adjustment, _ = nnx.merge(graphdef, state)
-        model.weights = nnx.Param(model_global_adjustment(weights))
-    else:
-        model, _ = nnx.merge(graphdef, state)
+    print(f"{bcolors.OKGREEN}Contrast scale a = {scale:.4f} (median of {int(valid.sum())} images), "
+          f"background b = {offset:.4g} [not applied to shared volume].{bcolors.ENDC}")
 
-    return model, loss_history
+    model.weights = nnx.Param(scale * model.weights.get_value())
+    return model, {"scale": scale, "offset": offset, "n_used": int(valid.sum()),
+                   "a_per_image": a_all[valid]}
 
 
 @jax.jit
