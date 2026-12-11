@@ -21,11 +21,26 @@ from hax.layers import *
 # How many latents to encode before clustering them into the intermediate heterogeneous volumes
 LATENTS_FOR_CLUSTERING = 2048
 
-# Parameters for sphere-coverage loss
+# Anchors and uniformity losses: "so3" (whole rotation space) or "sphere" (third column only)
+ROTATION_UNIFORMITY = "so3"
+
+# Parameters for the coverage loss (so3: bins ~31 deg apart over SO(3))
 CANDIDATE_COVERAGE_EPOCHS = 10.0
-CANDIDATE_COVERAGE_BINS = 256
-CANDIDATE_COVERAGE_KAPPA = 32.0
+CANDIDATE_COVERAGE_BINS = 512 if ROTATION_UNIFORMITY == "so3" else 256
+CANDIDATE_COVERAGE_KAPPA = 5.5 if ROTATION_UNIFORMITY == "so3" else 32.0
 CANDIDATE_BANK_SAMPLES = 1024
+
+# First epoch with the in-plane search during training
+IN_PLANE_SEARCH_START_EPOCH = 10
+
+# First epoch with the shift search during training
+SHIFT_SEARCH_START_EPOCH = 10
+
+# First epoch with the symmetry imposed in an ab initio run (C1 before; its frame is then estimated from the map)
+SYMMETRY_START_EPOCH = 40
+
+# First epoch with the per-hypothesis uniformity loss
+EXPLORE_NON_WINNERS_START_EPOCH = 10
 CANDIDATE_BANK_MIX = 0.5
 
 # Learning rates of the consensus volume and heterogeneity encoder/decoder
@@ -180,6 +195,75 @@ def sliced_wasserstein_sphere(
     return jnp.mean((d_sorted - u_sorted) ** 2)
 
 
+def generate_so3_rotations(n: int) -> np.ndarray:
+    """ Generates N (3, 3) rotation matrices that distribute evenly over SO(3) """
+    s = np.arange(0, n, dtype=float) + 0.5
+    t = s / n
+    d = 2.0 * np.pi * s
+    r, R = np.sqrt(t), np.sqrt(1.0 - t)
+    alpha, beta = d / np.sqrt(2.0), d / 1.533751168755204288118041
+
+    # Unit quaternions (x, y, z, w)
+    x, y, z, w = r * np.sin(alpha), r * np.cos(alpha), R * np.sin(beta), R * np.cos(beta)
+
+    return np.stack([
+        np.stack([1.0 - 2.0 * (y ** 2 + z ** 2), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)], axis=-1),
+        np.stack([2.0 * (x * y + z * w), 1.0 - 2.0 * (x ** 2 + z ** 2), 2.0 * (y * z - x * w)], axis=-1),
+        np.stack([2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x ** 2 + y ** 2)], axis=-1),
+    ], axis=1)
+
+
+def sliced_wasserstein_rotations(rotations: jax.Array, rng: jax.Array, n_projections: int = 64) -> jax.Array:
+    """ Sliced Wasserstein distance between rotation samples and a uniform distribution over SO(3) """
+    n = rotations.shape[0]
+    rng_proj, rng_prior = jax.random.split(rng)
+
+    # Sample reference uniform rotations
+    uniform_rotations = random_rotation_matrices(n, rng_prior).astype(rotations.dtype)
+
+    # Random projection directions (unit norm, same scale as a projected direction)
+    raw_proj = jax.random.normal(rng_proj, shape=(n_projections, 9))
+    proj_dirs = raw_proj / jnp.linalg.norm(raw_proj, axis=-1, keepdims=True)
+
+    # Project both sets onto each direction: (n_projections, N)
+    d_proj = jnp.einsum("pd,nd->pn", proj_dirs, rotations.reshape(n, 9))
+    u_proj = jnp.einsum("pd,nd->pn", proj_dirs, uniform_rotations.reshape(n, 9))
+
+    # Sort and compute L2 distance between sorted projections
+    d_sorted = jnp.sort(d_proj, axis=-1)
+    u_sorted = jnp.sort(u_proj, axis=-1)
+
+    return jnp.mean((d_sorted - u_sorted) ** 2)
+
+
+def rotation_coverage_loss(rotations, bin_rotations, memory_bank, bank_count, key,
+                           kappa=5.5, bank_samples=1024, bank_mix=0.5, eps=1e-8):
+    """Same occupancy KL as candidate_coverage_loss, with bins and samples over SO(3) (rotations as (N, 9))"""
+    rotation_key, sample_key = jax.random.split(key)
+    n_bins = bin_rotations.shape[0]
+    rotation = random_rotation_matrices(1, rotation_key)[0].astype(rotations.dtype)
+    bins = jnp.matmul(rotation, bin_rotations).reshape(n_bins, 9)
+
+    def soft_occupancy(samples):
+        # Cosine of the rotation angle between each sample and each bin
+        cos_angle = 0.5 * (jnp.einsum("nd,kd->nk", samples, bins) - 1.0)
+        return jnp.mean(jax.nn.softmax(jnp.asarray(kappa, dtype=samples.dtype) * cos_angle, axis=-1), axis=0)
+
+    occupancy = soft_occupancy(rotations)
+    if bank_samples > 0:
+        valid_count = jnp.maximum(jnp.asarray(bank_count, dtype=jnp.int32), 1)
+        indices = jax.random.randint(
+            sample_key, (bank_samples,), minval=0, maxval=valid_count)
+        historical_occupancy = soft_occupancy(jax.lax.stop_gradient(memory_bank[indices]))
+        effective_mix = jnp.asarray(bank_mix, rotations.dtype) * (
+            jnp.asarray(bank_count) > 0).astype(rotations.dtype)
+        occupancy = ((1.0 - effective_mix) * occupancy
+                     + effective_mix * historical_occupancy)
+
+    occupancy = occupancy / jnp.maximum(jnp.sum(occupancy), eps)
+    return jnp.sum(occupancy * jnp.log(jnp.maximum(occupancy * n_bins, eps)))
+
+
 def repulsion_loss(
         directions: jax.Array,  # (N, 3) unit vectors
         s: float = 2.0,  # Riesz exponent: higher = more local repulsion
@@ -301,7 +385,8 @@ class EncoderPose(nnx.Module):
         self.hidden_layers_linear = nnx.List(hidden_layers_linear)
 
         # Anchor rotations
-        self.anchor_rotations = jnp.array(generate_spherical_rotations(num_components))
+        generate_anchors = generate_so3_rotations if ROTATION_UNIFORMITY == "so3" else generate_spherical_rotations
+        self.anchor_rotations = jnp.array(generate_anchors(num_components))
 
         # Layers to 9D rotation
         self.ensemble_6d_heads = PoseHeadEnsemble(num_members=num_components, is_refine=False, rngs=rngs)
@@ -820,7 +905,7 @@ class ReconSIREN(nnx.Module):
 
         #### Memory bank for latent spaces ####
         self.bank_size = bank_size
-        self.memory_bank = MemoryBank(array_init=jnp.zeros((bank_size, 3), dtype=jnp.float32))
+        self.memory_bank = MemoryBank(array_init=jnp.zeros((bank_size, 9), dtype=jnp.float32))
 
         winner_init = jax.random.normal(rngs.params(), (bank_size, 3))
         winner_init = winner_init / jnp.linalg.norm(winner_init, axis=-1, keepdims=True)
@@ -1091,6 +1176,49 @@ def volume_optimizer_transform(parameterization, volume_lr, coords_lr=None,
             label_params))
 
 
+def estimate_symmetry_frame(coords, values, group_matrices, grid=24, n_candidates=1000):
+    """ Finds the symmetry axis in the current map """
+    from scipy.ndimage import gaussian_filter
+    from scipy.spatial.transform import Rotation
+
+    coords, group_matrices = np.asarray(coords, np.float64), np.asarray(group_matrices, np.float64)
+    mass = np.maximum(np.asarray(values, np.float64), 0.0)
+    centre = (mass[:, None] * coords).sum(axis=0) / max(mass.sum(), 1e-12)
+    points = coords - centre
+    radius = max(float(np.quantile(np.linalg.norm(points, axis=1), 0.99)), 1e-6)
+    edges = np.linspace(-radius, radius, grid + 1)
+
+    # A few operations spread over the group are enough to fix its frame
+    n_ops = group_matrices.shape[0]
+    operations = group_matrices[np.unique(np.linspace(1, n_ops - 1, min(3, n_ops - 1)).astype(int))]
+
+    def density(p):
+        return gaussian_filter(np.histogramdd(p, bins=(edges, edges, edges), weights=mass)[0], 1.0).ravel()
+
+    def score(Q):
+        aligned = points @ Q.T
+        reference = density(aligned)
+        return float(np.mean([np.corrcoef(reference, density(aligned @ S.T))[0, 1] for S in operations]))
+
+    # Coarse search over rotation space, then local refinement
+    candidates = generate_so3_rotations(n_candidates)
+    scores = [score(Q) for Q in candidates]
+    best, best_score = candidates[int(np.argmax(scores))], float(np.max(scores))
+    for step in np.radians([16.0, 8.0, 4.0, 2.0, 1.0, 0.5]):
+        improved = True
+        while improved:
+            improved = False
+            for rotvec in step * np.concatenate([np.eye(3), -np.eye(3)]):
+                trial = Rotation.from_rotvec(rotvec).as_matrix() @ best
+                trial_score = score(trial)
+                if trial_score > best_score:
+                    best, best_score, improved = trial, trial_score, True
+
+    rotations = np.einsum("ji,njk,kl->nil", best, group_matrices, best)
+    translations = np.einsum("nij,j->ni", np.eye(3)[None, ...] - rotations, centre)
+    return rotations.astype(np.float32), translations.astype(np.float32), best_score, score(np.eye(3))
+
+
 def score_candidates(model, x, values, coords, rotations, shifts, ctf, std=None):
     """Render every candidate once and return its reconstruction loss."""
     std = model.get_std() if std is None else std
@@ -1100,18 +1228,102 @@ def score_candidates(model, x, values, coords, rotations, shifts, ctf, std=None)
     return candidate_reconstruction_losses(images, x, ctf, model.ctf_type)
 
 
+def in_plane_search_rotations(predicted, target, n_angles):
+    """ Best in-plane rotation of each rendered image (B, H, W) against its target, searched over n_angles rotations. """
+    size = predicted.shape[-1]
+    step = int(np.ceil(np.pi * size / n_angles))
+    n_theta = n_angles * step
+    radii = jnp.arange(0.5, 0.5 * size - 1.0, 1.0, dtype=jnp.float32)
+    theta = 2.0 * jnp.pi * jnp.arange(n_theta, dtype=jnp.float32) / n_theta
+    rows = radii[:, None] * jnp.sin(theta)[None, :] + 0.5 * size
+    cols = radii[:, None] * jnp.cos(theta)[None, :] + 0.5 * size
+
+    def to_polar(images):
+        return jax.vmap(lambda image: jax.scipy.ndimage.map_coordinates(
+            image, [rows, cols], order=1, mode="constant"))(images)
+
+    # Angular cross-correlation (area weighted): correlation[s] = sum_theta predicted[theta - s] * target[theta]
+    predicted_ft = jnp.fft.rfft(to_polar(predicted) * radii[None, :, None], axis=-1)
+    target_ft = jnp.fft.rfft(to_polar(target), axis=-1)
+    correlation = jnp.fft.irfft(jnp.sum(jnp.conj(predicted_ft) * target_ft, axis=1), n=n_theta, axis=-1)
+
+    best = theta[step * jnp.argmax(correlation[:, ::step], axis=-1)]
+    cos, sin = jnp.cos(best), jnp.sin(best)
+    zeros, ones = jnp.zeros_like(best), jnp.ones_like(best)
+    return jnp.stack([jnp.stack([cos, -sin, zeros], axis=-1),
+                      jnp.stack([sin, cos, zeros], axis=-1),
+                      jnp.stack([zeros, zeros, ones], axis=-1)], axis=1)
+
+
+def refine_in_plane(model, x, values, coords, rotations, shifts, ctf, std, n_angles):
+    """In-plane search for one pose per image without gradient"""
+    images = model.phys_decoder(
+        x, jax.lax.stop_gradient(values), jax.lax.stop_gradient(coords), model.xsize,
+        jax.lax.stop_gradient(rotations), jax.lax.stop_gradient(shifts),
+        ctf, model.ctf_type, jax.lax.stop_gradient(std))
+    _, predicted, target = candidate_reconstruction_losses(
+        images, x, ctf, model.ctf_type, return_prepared=True)
+    in_plane = jax.lax.stop_gradient(in_plane_search_rotations(
+        predicted[:, 0].astype(jnp.float32), target[:, 0].astype(jnp.float32), n_angles)).astype(rotations.dtype)
+    return (jnp.matmul(in_plane[:, None, :, :], rotations),
+            jnp.einsum("bij,bnj->bni", in_plane[:, :2, :2], shifts))
+
+
+def shift_search_offsets(predicted, target, radius, noise_filter=None):
+    """ Shift (x, y) that best moves each rendered image (B, H, W) onto its target """
+    size = predicted.shape[-1]
+    batch = jnp.arange(predicted.shape[0])
+
+    # correlation[dy, dx] = sum_p predicted[p] * target[p + d] (periodic)
+    cross_spectrum = jnp.conj(jnp.fft.rfft2(predicted)) * jnp.fft.rfft2(target)
+    if noise_filter is not None:
+        cross_spectrum = cross_spectrum * jnp.square(noise_filter[:, :size // 2 + 1])
+    correlation = jnp.fft.irfft2(cross_spectrum, s=predicted.shape[-2:])
+    offsets = (jnp.arange(size) + size // 2) % size - size // 2
+    dy, dx = jnp.meshgrid(offsets, offsets, indexing="ij")
+    inside = dx * dx + dy * dy <= radius ** 2
+    peak = jnp.argmax(jnp.where(inside, correlation, -jnp.inf).reshape(predicted.shape[0], -1), axis=-1)
+    rows, cols = peak // size, peak % size
+
+    def sub_pixel(minus, centre, plus):
+        curvature = minus - 2.0 * centre + plus
+        return jnp.clip(jnp.where(jnp.abs(curvature) > 1e-12, 0.5 * (minus - plus) / curvature, 0.0), -0.5, 0.5)
+
+    centre = correlation[batch, rows, cols]
+    sub_y = sub_pixel(correlation[batch, (rows - 1) % size, cols], centre, correlation[batch, (rows + 1) % size, cols])
+    sub_x = sub_pixel(correlation[batch, rows, (cols - 1) % size], centre, correlation[batch, rows, (cols + 1) % size])
+    return jnp.stack([offsets[cols] + sub_x, offsets[rows] + sub_y], axis=-1)
+
+
+def refine_shift(model, x, values, coords, rotations, shifts, ctf, std, radius, noise_filter=None):
+    """Shift search for one pose per image (rotations (B, 1, 3, 3), shifts (B, 1, 2)), without gradient"""
+    images = model.phys_decoder(
+        x, jax.lax.stop_gradient(values), jax.lax.stop_gradient(coords), model.xsize,
+        jax.lax.stop_gradient(rotations), jax.lax.stop_gradient(shifts),
+        ctf, model.ctf_type, jax.lax.stop_gradient(std))
+    _, predicted, target = candidate_reconstruction_losses(
+        images, x, ctf, model.ctf_type, return_prepared=True)
+    offsets = jax.lax.stop_gradient(shift_search_offsets(
+        predicted[:, 0].astype(jnp.float32), target[:, 0].astype(jnp.float32), radius,
+        noise_filter)).astype(shifts.dtype)
+    return shifts - offsets[:, None, :]
+
+
 @partial(jax.jit, static_argnames=("use_tau",
                                    "apply_candidate_coverage",
                                    "apply_loss_whitening",
                                    "apply_geometry_priors", "apply_support",
-                                   "train_heterogeneity", "return_metrics"),
+                                   "train_heterogeneity", "return_metrics",
+                                   "in_plane_search", "shift_search",
+                                   "explore_non_winners", "apply_symmetry"),
          donate_argnums=(1,))
 def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_tau=False, lambda_uniform=0.1,
                           apply_candidate_coverage=False, candidate_coverage_weight=0.0, apply_loss_whitening=False,
                           whiten_weight=0.0, whiten_filter=None, apply_geometry_priors=False, spacing_weight=0.0,
                           smoothness_weight=0.0, neighbor_indices=None, apply_support=False, support_center=None,
                           support_radius=0.0, support_weight=0.0, train_heterogeneity=True, return_metrics=False,
-                          extra_blur=0.0):
+                          extra_blur=0.0, in_plane_search=0, shift_search=0.0, explore_non_winners=False,
+                          apply_symmetry=False, symmetry_rotations=None, symmetry_translations=None):
     model, optimizer_pose, optimizer_volume, optimizer_het = nnx.merge(graphdef, state)
 
     # Random keys
@@ -1138,9 +1350,11 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
         rotations = jnp.matmul(current_rotations[:, None, :, :], rotations)  # TODO: The two options seem to work?
         shifts = current_shifts[:, None, :] + shifts
 
-        # Random symmetry matrices
-        random_indices = jax.random.choice(choice_key, jnp.arange(model.symmetry_matrices.shape[0]), shape=(rotations.shape[0],))
-        rotations = jnp.matmul(jnp.transpose(model.symmetry_matrices[random_indices], (0, 2, 1))[:, None, :, :], rotations)
+        # Random symmetry operation considering the symmetry axis
+        if apply_symmetry:
+            random_indices = jax.random.choice(choice_key, symmetry_rotations.shape[0], shape=(rotations.shape[0],))
+            shifts = shifts - jnp.einsum("bnij,bj->bni", rotations, symmetry_translations[random_indices])[..., :2]
+            rotations = jnp.matmul(rotations, symmetry_rotations[random_indices][:, None, :, :])
 
         rotations_eval, shifts_eval = rotations, shifts
 
@@ -1163,6 +1377,13 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
         # Compute losses for winner (with gradients)
         rotations_selected = rotations_eval[batch_indices, min_indices][:, None, ...]
         shifts_selected = shifts_eval[batch_indices, min_indices][:, None, ...]
+        if in_plane_search > 0:
+            rotations_selected, shifts_selected = refine_in_plane(
+                model, x, values, coords, rotations_selected, shifts_selected, ctf, std_eff, in_plane_search)
+        if shift_search > 0:
+            shifts_selected = refine_shift(
+                model, x, values, coords, rotations_selected, shifts_selected, ctf, std_eff, shift_search,
+                whiten_filter)
         selected_images = model.phys_decoder(
             x, values, coords, model.xsize, rotations_selected, shifts_selected,
             ctf, model.ctf_type, std_eff)
@@ -1187,6 +1408,8 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
         min_indices_het = jnp.argmin(candidate_losses, axis=1)
         rotations_het = rotations_eval[jnp.arange(x.shape[0]), min_indices_het, :][:, None, ...]
         shifts_het = shifts_eval[jnp.arange(x.shape[0]), min_indices_het, :][:, None, ...]
+        if (in_plane_search > 0 or shift_search > 0) and not use_tau:
+            rotations_het, shifts_het = rotations_selected, shifts_selected
 
         # Inialize some values for later
         latent_dim = model.encoder_het.mean_x.out_features
@@ -1204,6 +1427,25 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
                 base_values = jax.lax.stop_gradient(values)
             coords_het, values_het = model.delta_het_decoder(
                 latent, base_coords=base_coords, base_values=base_values)
+
+            if apply_symmetry:
+                # Heterogeneity stays C1
+                def symmetry_copy_losses(operation):
+                    rotation, translation = operation
+                    images_copy = model.phys_decoder(
+                        x, jax.lax.stop_gradient(values_het), jax.lax.stop_gradient(coords_het), model.xsize,
+                        jax.lax.stop_gradient(jnp.matmul(rotations_het, rotation)),
+                        jax.lax.stop_gradient(shifts_het - jnp.matmul(rotations_het, translation)[..., :2]),
+                        ctf, model.ctf_type, jax.lax.stop_gradient(std_eff))
+                    return candidate_reconstruction_losses(
+                        images_copy, x, ctf, model.ctf_type, normalize_target=model.het_normalize_target)[:, 0]
+
+                best_copy = jnp.argmin(jax.lax.map(
+                    symmetry_copy_losses, (symmetry_rotations, symmetry_translations)), axis=0)
+                shifts_het = shifts_het - jnp.einsum(
+                    "bnij,bj->bni", rotations_het, symmetry_translations[best_copy])[..., :2]
+                rotations_het = jnp.matmul(rotations_het, symmetry_rotations[best_copy][:, None, :, :])
+
             images_het = model.phys_decoder(
                 x, values_het, coords_het, model.xsize,
                 jax.lax.stop_gradient(rotations_het), jax.lax.stop_gradient(shifts_het),
@@ -1238,20 +1480,48 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
 
         # Uniform angular distribution loss
         rotations_flat = rearrange(rotations, "b n w h -> (b n) w h")
-        candidate_directions = rotations_flat[:, :, 2]
+        candidate_rotations = rotations_flat.reshape(-1, 9)
         winner_directions = rotations_selected[:, 0, :, 2]
 
-        loss_swd = sliced_wasserstein_sphere(candidate_directions, rng=swd_key, n_projections=64)
+        if explore_non_winners:
+            # Each hypothesis spreads its own poses over the batch; the pose an image picked is left to its reconstruction
+            is_winner = jax.nn.one_hot(min_indices, rotations.shape[1], dtype=jnp.bool_)[..., None, None]
+            rotations_explore = jnp.where(is_winner, jax.lax.stop_gradient(rotations), rotations)
+            swd_keys = jax.random.split(swd_key, rotations.shape[1])
+            if ROTATION_UNIFORMITY == "so3":
+                loss_swd = jnp.mean(jax.vmap(
+                    lambda r, k: sliced_wasserstein_rotations(r, rng=k, n_projections=64),
+                    in_axes=(1, 0))(rotations_explore, swd_keys))
+            else:
+                loss_swd = jnp.mean(jax.vmap(
+                    lambda r, k: sliced_wasserstein_sphere(r[:, :, 2], rng=k, n_projections=64),
+                    in_axes=(1, 0))(rotations_explore, swd_keys))
+        elif ROTATION_UNIFORMITY == "so3":
+            loss_swd = sliced_wasserstein_rotations(rotations_flat, rng=swd_key, n_projections=64)
+        else:
+            loss_swd = sliced_wasserstein_sphere(rotations_flat[:, :, 2], rng=swd_key, n_projections=64)
         loss_uniform = lambda_uniform * loss_swd
 
-        # Uniform coverage of the projection sphere loss
+        # Uniform coverage of the rotation space loss
         coverage_loss = jnp.asarray(0.0, dtype=recon_loss.dtype)
-        if apply_candidate_coverage:
+        if apply_candidate_coverage and ROTATION_UNIFORMITY == "so3":
+            coverage_bins = jnp.asarray(
+                generate_so3_rotations(CANDIDATE_COVERAGE_BINS),
+                dtype=candidate_rotations.dtype)
+            coverage_loss = rotation_coverage_loss(
+                candidate_rotations, coverage_bins, model.memory_bank.get(),
+                model.candidate_bank_count.get_value(), coverage_key,
+                kappa=CANDIDATE_COVERAGE_KAPPA,
+                bank_samples=CANDIDATE_BANK_SAMPLES,
+                bank_mix=CANDIDATE_BANK_MIX)
+        elif apply_candidate_coverage:
+            # The bank keeps full rotations in both modes, the sphere loss reads their third column
             coverage_bins = jnp.asarray(
                 generate_spherical_rotations(CANDIDATE_COVERAGE_BINS)[:, :, 2],
-                dtype=candidate_directions.dtype)
+                dtype=candidate_rotations.dtype)
             coverage_loss = candidate_coverage_loss(
-                candidate_directions, coverage_bins, model.memory_bank.get(),
+                rotations_flat[:, :, 2], coverage_bins,
+                model.memory_bank.get().reshape(-1, 3, 3)[:, :, 2],
                 model.candidate_bank_count.get_value(), coverage_key,
                 kappa=CANDIDATE_COVERAGE_KAPPA,
                 bank_samples=CANDIDATE_BANK_SAMPLES,
@@ -1290,7 +1560,7 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
                         support_center, support_radius, std_eff))
 
         metrics = (recon_loss, recon_het_loss)
-        return loss, (metrics, candidate_directions, winner_directions, latent)
+        return loss, (metrics, candidate_rotations, winner_directions, latent)
 
     # Optimizer parameters
     params_pose = nnx.All(nnx.Param, nnx.PathContains('encoder_pose'))
@@ -1326,7 +1596,7 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
         x = wiener2DFilter(jnp.squeeze(x), ctf)[..., None]
 
     grad_fn = nnx.value_and_grad(loss_fn, argnums=nnx.DiffState(0, (params_pose, params_volume, params_het)), has_aux=True)
-    (loss, (metrics, candidate_directions, winner_directions, latent)), grads_combined = grad_fn(model, x)
+    (loss, (metrics, candidate_rotations, winner_directions, latent)), grads_combined = grad_fn(model, x)
 
     grads_pose, grads_volume, grads_het = grads_combined.split(params_pose, params_volume, params_het)
 
@@ -1335,12 +1605,12 @@ def train_step_reconsiren(graphdef, state, x, labels, md, key, tau=0.0001, use_t
     if train_heterogeneity:
         optimizer_het.update(model, grads_het)
 
-    model.memory_bank.enqueue(jax.lax.stop_gradient(candidate_directions))
+    model.memory_bank.enqueue(jax.lax.stop_gradient(candidate_rotations))
     model.winner_memory_bank.enqueue(jax.lax.stop_gradient(winner_directions))
 
     model.candidate_bank_count.value = jnp.minimum(
         model.memory_bank.buffer_size,
-        model.candidate_bank_count.get_value() + candidate_directions.shape[0])
+        model.candidate_bank_count.get_value() + candidate_rotations.shape[0])
     model.winner_bank_count.value = jnp.minimum(
         model.winner_memory_bank.buffer_size,
         model.winner_bank_count.get_value() + winner_directions.shape[0])
@@ -1387,7 +1657,7 @@ def validation_step_reconsiren(graphdef, state, x, labels, md, key):
 
         # Random symmetry matrices
         random_indices = jax.random.choice(choice_key, jnp.arange(model.symmetry_matrices.shape[0]), shape=(rotations.shape[0],))
-        rotations = jnp.matmul(jnp.transpose(model.symmetry_matrices[random_indices], (0, 2, 1))[:, None, :, :], rotations)
+        rotations = jnp.matmul(rotations, model.symmetry_matrices[random_indices][:, None, :, :])
 
         # Generate projections
         images_corrected = model.phys_decoder(x, values, coords, model.xsize, rotations, shifts, ctf, model.ctf_type, model.get_std())
@@ -1466,8 +1736,9 @@ def validation_step_reconsiren(graphdef, state, x, labels, md, key):
     return loss
 
 
-@jax.jit
-def predict_angular_assignment_step_reconsiren(graphdef, state, x, labels, md, key):
+@partial(jax.jit, static_argnames=("in_plane_search", "shift_search"))
+def predict_angular_assignment_step_reconsiren(graphdef, state, x, labels, md, key, in_plane_search=0, shift_search=0.0,
+                                               noise_filter=None):
     model = nnx.merge(graphdef, state)
 
     distributions_key, key = jax.random.split(key, 2)
@@ -1528,6 +1799,17 @@ def predict_angular_assignment_step_reconsiren(graphdef, state, x, labels, md, k
     rotations = rotations[jnp.arange(x.shape[0]), min_indices, :]
     shifts = shifts[jnp.arange(x.shape[0]), min_indices, :]
 
+    if in_plane_search > 0:
+        rotations, shifts = refine_in_plane(
+            model, x, values, coords, rotations[:, None, ...], shifts[:, None, ...],
+            ctf, model.get_std(), in_plane_search)
+        rotations, shifts = rotations[:, 0], shifts[:, 0]
+
+    if shift_search > 0:
+        shifts = refine_shift(
+            model, x, values, coords, rotations[:, None, ...], shifts[:, None, ...],
+            ctf, model.get_std(), shift_search, noise_filter)[:, 0]
+
     return rotations, shifts, latent
 
 euler_from_matrix_batch = jax.vmap(jax.jit(euler_from_matrix))
@@ -1577,18 +1859,18 @@ def main():
                         help=f"If your input metadata has already and angular assignment and shifts, you can provide this option to refine those angles instead of finding an {bcolors.ITALIC}ab initio{bcolors.ENDC} "
                              f"alignment.")
     parser.add_argument("--do_not_use_anchor_rotations", action="store_true",
-                        help=f"By default the poses proposed by the encoder are composed with a fixed set of anchor rotations spread on a spherical grid (one per pose hypothesis), which "
+                        help=f"By default the poses proposed by the encoder are composed with a fixed set of anchor rotations spread over rotation space (one per pose hypothesis), which "
                              f"biases the {bcolors.ITALIC}ab initio{bcolors.ENDC} pose search to cover orientation space more evenly. Provide this option to disable that composition.")
     ca.add_symmetry_group(parser)
     parser.add_argument("--num_components", required=False, type=int, default=18,
                         help=f"Number of candidate pose hypotheses the pose encoder proposes per image during the {bcolors.ITALIC}ab initio{bcolors.ENDC} search. "
-                             f"For every image the network evaluates this many orientations (anchored on a spherical grid), renders a projection for each and keeps the "
+                             f"For every image the network evaluates this many orientations (anchored on a grid of rotations), renders a projection for each and keeps the "
                              f"best-matching one. A larger value covers orientation space more densely, making the pose search more robust to local minima, but increases GPU "
                              f"memory and compute roughly linearly (this is the main driver of ReconSIREN's training footprint). Set it lower to fit a smaller GPU at the cost of a "
                              f"coarser pose search. Default: 18.")
     parser.add_argument("--candidate_coverage_weight", type=float, default=0.01,
-                        help=f"Weight of the bank-aware spherical occupancy KL, which spreads the pose "
-                             f"hypotheses over the projection sphere during the first "
+                        help=f"Weight of the bank-aware rotation occupancy KL, which spreads the pose "
+                             f"hypotheses over rotation space during the first "
                              f"{int(CANDIDATE_COVERAGE_EPOCHS)} epochs of the {bcolors.ITALIC}ab initio{bcolors.ENDC} search. "
                              f"Set it to 0 to disable the loss entirely.")
     parser.add_argument("--heterogeneity_profile", choices=("legacy", "anti_collapse"),
@@ -1629,6 +1911,26 @@ def main():
                         help="Disable periodic recycling of amplitude-dead Gaussians next to mass-carrying ones.")
     parser.add_argument("--recycle_every", type=int, default=5,
                         help="Epoch cadence for point recycling after the warm-up")
+    parser.add_argument("--explore_non_winners", action="store_true",
+                        help="Apply the uniformity loss to every pose hypothesis on its own (over the particles of the batch) instead "
+                             "of to all hypotheses pooled. A hypothesis then proposes a different pose for every particle that did "
+                             "not pick it, spread over rotation space, while the pose a particle picked is only driven by its "
+                             "reconstruction loss. It starts after the first "
+                             f"{EXPLORE_NON_WINNERS_START_EPOCH} epochs (pooled loss before). Needs a batch size large enough to "
+                             "describe a distribution (32 or more).")
+    parser.add_argument("--shift_search", type=float, default=0.0,
+                        help="Maximum in-plane shift correction, in pixels, searched for the winning pose hypothesis of every "
+                             "particle: its rendered image is cross-correlated with the particle and the peak within this radius "
+                             "(sub-pixel) is added to the predicted shift before the reconstruction loss. Frequencies are weighted by the "
+                             "inverse of the estimated noise power (matched filter). Useful when the pose "
+                             "network does not centre the particles accurately. During training it starts after the first "
+                             f"{SHIFT_SEARCH_START_EPOCH} epochs. Provide the same value in predict mode. Default: 0 (disabled).")
+    parser.add_argument("--in_plane_search", type=int, default=0,
+                        help="Number of in-plane rotations (evenly spaced over 360 degrees) tested on the rendered image of the "
+                             "winning pose hypothesis of every particle; the best one is composed with that pose before the "
+                             "reconstruction loss. Useful when the in-plane angle is the bottleneck (strong preferred orientation, "
+                             "ring-like particles). During training it starts after the first "
+                             f"{IN_PLANE_SEARCH_START_EPOCH} epochs. Provide the same value in predict mode. Default: 0 (disabled).")
     ca.add_ctf_type(parser)
     ca.add_mode(parser)
     ca.add_epochs(parser)
@@ -1645,6 +1947,10 @@ def main():
         parser.error("--candidate_coverage_weight must be non-negative")
     if args.support_weight < 0.0:
         parser.error("--support_weight must be non-negative")
+    if args.in_plane_search < 0:
+        parser.error("--in_plane_search must be non-negative")
+    if args.shift_search < 0.0:
+        parser.error("--shift_search must be non-negative")
     if args.spacing_prior_weight < 0.0 or args.amplitude_smoothness_weight < 0.0:
         parser.error("--spacing_prior_weight and --amplitude_smoothness_weight must be non-negative")
     if args.recycle_every < 1:
@@ -1863,11 +2169,11 @@ def main():
         with closing(iter(data_loader_train)) as iter_data_loader:
             x_example, labels_example = next(iter_data_loader)
             whiten_filter = None
-            if args.whiten_loss_weight > 0.0:
+            if args.whiten_loss_weight > 0.0 or args.shift_search > 0.0:
                 noise_psd = estimate_noise_psd(jnp.asarray(x_example, jnp.float32))
                 whiten_filter = whitening_filter_2d(noise_psd, (xsize, xsize))
                 print(f"{bcolors.OKCYAN}Estimated the noise power spectrum for loss "
-                      f"whitening from {x_example.shape[0]} particles{bcolors.ENDC}")
+                      f"whitening / shift search from {x_example.shape[0]} particles{bcolors.ENDC}")
             x_example = jax.vmap(min_max_scale)(x_example)
             writer.add_images("Training data batch", x_example, dataformats="NHWC")
 
@@ -1895,6 +2201,13 @@ def main():
             wrt=params_volume)
         optimizer_het = nnx.Optimizer(reconsiren, optax.chain(optax.clip_by_global_norm(1.0),optax.adamw(learning_rate=HET_LEARNING_RATE, eps=1e-6)), wrt=params_het)
         het_start_epoch = reconsiren.het_start_epoch
+
+        # Symmetry: ab initio runs start in C1 and impose it once its frame can be read from the map
+        symmetry_group_matrices = np.asarray(reconsiren.symmetry_matrices, np.float32)
+        symmetry_enabled = symmetry_group_matrices.shape[0] > 1
+        symmetry_rotations = jnp.asarray(symmetry_group_matrices)
+        symmetry_translations = jnp.zeros((symmetry_group_matrices.shape[0], 3), dtype=jnp.float32)
+        symmetry_ready = args.vol is not None or args.refine_current_assignment
         # Geometry feature state (host side): the kNN graph and shrink-wrap
         # support are refreshed from the live cloud at every epoch boundary.
         geometry_priors_enabled = ((args.spacing_prior_weight > 0.0
@@ -1934,7 +2247,7 @@ def main():
         training_volume_log = " / volume" if not args.do_not_learn_volume else ""
         print(f"{bcolors.OKCYAN}\n###### Training angular assignment / shifts{training_volume_log} / heterogeneity... ######")
 
-        i = 0
+        i = resume_epoch
         pbar = tqdm(range(resume_epoch * steps_per_epoch, args.epochs * steps_per_epoch), file=sys.stdout, ascii=" >=",
                     colour="green",
                     bar_format="{l_bar}{bar:10}{r_bar}{bar:-10b}")
@@ -1945,6 +2258,20 @@ def main():
                 epoch_index = total_steps // steps_per_epoch
 
                 if total_steps % steps_per_epoch == 0:
+                    # Symmetry frame (once, from the C1 map)
+                    if symmetry_enabled and not symmetry_ready and epoch_index >= SYMMETRY_START_EPOCH:
+                        reconsiren_cloud, _, _, _ = nnx.merge(graphdef, state)
+                        cloud_coords, cloud_values = decode_cloud(reconsiren_cloud)
+                        symmetry_rotations, symmetry_translations, frame_score, unaligned_score = estimate_symmetry_frame(
+                            np.asarray(cloud_coords[0], np.float32), np.asarray(cloud_values[0], np.float32),
+                            symmetry_group_matrices)
+                        symmetry_rotations = jnp.asarray(symmetry_rotations)
+                        symmetry_translations = jnp.asarray(symmetry_translations)
+                        symmetry_ready = True
+                        print(f"\n{bcolors.OKCYAN}Symmetry {args.symmetry_group} imposed from epoch {epoch_index + 1}: "
+                              f"map invariance {frame_score:.3f} in the estimated frame "
+                              f"({unaligned_score:.3f} without alignment){bcolors.ENDC}")
+
                     # Gaussian recycling
                     if recycling_enabled and total_steps > 1500 and (
                             epoch_index % args.recycle_every == 0):
@@ -2038,6 +2365,8 @@ def main():
                                 if n_valid == 0:
                                     continue
                                 directions = np.array(bank[:n_valid])
+                                if directions.shape[1] == 9:
+                                    directions = directions.reshape(-1, 3, 3)[:, :, 2]
                                 dir_x, dir_y, dir_z = (
                                     directions[:, 0], directions[:, 1], directions[:, 2])
                                 beta = jnp.arccos(jnp.clip(dir_z, -1.0, 1.0))
@@ -2124,7 +2453,16 @@ def main():
                     support_weight=args.support_weight,
                     train_heterogeneity=train_heterogeneity,
                     return_metrics=True,
-                    extra_blur=CLOUD_BLUR_WARMUP if use_tau else 0.0)
+                    extra_blur=CLOUD_BLUR_WARMUP if use_tau else 0.0,
+                    in_plane_search=(args.in_plane_search
+                                     if epoch_index >= IN_PLANE_SEARCH_START_EPOCH else 0),
+                    shift_search=(args.shift_search
+                                  if epoch_index >= SHIFT_SEARCH_START_EPOCH else 0.0),
+                    explore_non_winners=(args.explore_non_winners
+                                         and epoch_index >= EXPLORE_NON_WINNERS_START_EPOCH),
+                    apply_symmetry=symmetry_enabled and symmetry_ready,
+                    symmetry_rotations=symmetry_rotations,
+                    symmetry_translations=symmetry_translations)
                 recon_loss, recon_het_loss = metrics
                 total_loss += loss
                 total_recon_loss += recon_loss
@@ -2207,11 +2545,21 @@ def main():
         pbar = tqdm(data_loader, file=sys.stdout, ascii=" >=", colour="green", total=steps_per_epoch,
                     bar_format="{l_bar}{bar:10}{r_bar}{bar:-10b}")
 
+        # Noise spectrum for the shift search
+        noise_filter = None
+        if args.shift_search > 0.0:
+            probe_indices = np.linspace(0, len(generator.md) - 1, int(min(256, len(generator.md)))).astype(int)
+            probe = np.stack([np.squeeze(generator.md.getMetaDataImage(int(index))) for index in probe_indices])
+            noise_filter = whitening_filter_2d(estimate_noise_psd(jnp.asarray(probe, jnp.float32)), (xsize, xsize))
+
         graphdef, state = nnx.split(reconsiren)
         md_pred = generator.md
         latents = []
         for (x, labels) in pbar:
-            rotations, shifts, latent = predict_angular_assignment_step_reconsiren(graphdef, state, x, labels, md_columns, rng)
+            rotations, shifts, latent = predict_angular_assignment_step_reconsiren(graphdef, state, x, labels, md_columns, rng,
+                                                                                    in_plane_search=args.in_plane_search,
+                                                                                    shift_search=args.shift_search,
+                                                                                    noise_filter=noise_filter)
 
             # Convert rotation to Euler angles in Xmipp format
             euler_angles = xmippEulerFromMatrix(rotations)
