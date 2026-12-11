@@ -5,7 +5,7 @@ from contextlib import closing
 from functools import partial
 
 import numpy as np
-from scipy.special import gammaln
+from scipy.special import gammaln, polygamma
 
 import jax
 import jax.numpy as jnp
@@ -58,7 +58,7 @@ class SupportWall(nnx.Module):
         self.enabled = nnx.Variable(jnp.zeros((), jnp.float32))
         self.width = float(width)
 
-    def fit(self, X, radius_percentile=98.0, radius_margin=1.25, seed=0):
+    def fit(self, X, radius_percentile=98.0, radius_margin=2.0, seed=0):
         """Place the centres with k-means and give each the (margin-scaled) percentile radius of its members"""
         from sklearn.cluster import MiniBatchKMeans
 
@@ -119,19 +119,21 @@ class _Opaque:
         self.value = value
 
 
-class PathFinder(nnx.Module):
+class CryoPath(nnx.Module):
     # Slots of the ``fitted`` flag vector: which small networks have been trained
     _FIT_G, _FIT_E, _FIT_Z = 0, 1, 2
 
     def __init__(self, lat_dim, n_particles=None, feat_dim=None, max_points=2000, k=100,
                  hidden_energy=128, n_layers_energy=3, hidden_latent=256, n_layers_latent=3,
-                 n_wall_centres=256, *, rngs: nnx.Rngs):
+                 n_wall_centres=256, space="features", *, rngs: nnx.Rngs):
+        if space not in ("features", "latent"):
+            raise ValueError(f"space must be 'features' or 'latent', got {space!r}")
 
-        self.config = {"_target_": "hax.utils.path_finder.PathFinder", "lat_dim": int(lat_dim),
+        self.config = {"_target_": "hax.utils.cryopath.CryoPath", "lat_dim": int(lat_dim),
                        "n_particles": n_particles, "feat_dim": feat_dim, "max_points": int(max_points),
                        "k": int(k), "hidden_energy": int(hidden_energy), "n_layers_energy": int(n_layers_energy),
                        "hidden_latent": int(hidden_latent), "n_layers_latent": int(n_layers_latent),
-                       "n_wall_centres": int(n_wall_centres)}
+                       "n_wall_centres": int(n_wall_centres), "space": space}
 
         self.lat_dim, self.max_points, self.k = int(lat_dim), int(max_points), int(k)
 
@@ -139,7 +141,7 @@ class PathFinder(nnx.Module):
         self.G_model = self._new_energy_head(self.lat_dim, rngs)
         self.E_model = nnx.data(None)
 
-        # Instantiate variables created in PathFinder to allow saving them
+        # Instantiate variables created in CryoPath to allow saving them
         self.idx = nnx.Variable(jnp.zeros((self.max_points,), jnp.int32))       # mobile Gaussian indices
         self.w = nnx.Variable(jnp.zeros((self.max_points,), jnp.float32))       # their weights
         self.z_mean = nnx.Variable(jnp.zeros((self.lat_dim,), jnp.float32))
@@ -150,7 +152,7 @@ class PathFinder(nnx.Module):
         self.E_std = nnx.Variable(jnp.ones((), jnp.float32))
         self.fitted = nnx.Variable(jnp.zeros((3,), jnp.float32))                # [G, E, z] heads trained
         self.intrinsic_dim = nnx.Variable(jnp.zeros((), jnp.float32))
-        self.latent_space = self.G = self.F = self.mu = self.B = self.F_mean = self.F_std = nnx.data(None)
+        self.latent_space = self.G = self.F = self.mu = self.B = self.F_mean = self.F_std = self.M = nnx.data(None)
         self._allocate(n_particles, feat_dim, rngs)
 
         # Everything outside the state: hetsiren, k-NN searcher and jitted functions
@@ -173,8 +175,13 @@ class PathFinder(nnx.Module):
                 raise RuntimeError("feat_dim given before n_particles")
             self.config["feat_dim"] = d
             self.F = nnx.data(nnx.Variable(jnp.zeros((n, d), jnp.float32)))
-            self.mu = nnx.data(nnx.Variable(jnp.zeros((3 * self.max_points,), jnp.float32)))
-            self.B = nnx.data(nnx.Variable(jnp.zeros((3 * self.max_points, d), jnp.float32)))
+            # Latent space: mu, B map z -> F linearly and M is the metric at each particle
+            latent = self.config["space"] == "latent"
+            m = self.lat_dim if latent else 3 * self.max_points
+            self.mu = nnx.data(nnx.Variable(jnp.zeros((m,), jnp.float32)))
+            self.B = nnx.data(nnx.Variable(jnp.zeros((m, d), jnp.float32)))
+            if latent:
+                self.M = nnx.data(nnx.Variable(jnp.zeros((n, d, d), jnp.float32)))
             self.F_mean = nnx.data(nnx.Variable(jnp.zeros((d,), jnp.float32)))
             self.F_std = nnx.data(nnx.Variable(jnp.ones((d,), jnp.float32)))
             if rngs is None:
@@ -208,7 +215,7 @@ class PathFinder(nnx.Module):
     def finalize(self):
         """Rebuild every object derived from the variables"""
         derived = self._derived.value
-        if self.F is not None and self._hetsiren.value is not None:
+        if self.F is not None and (self._hetsiren.value is not None or self.M is not None):
             derived["feature_fn"] = self._build_feature_fn()
         if self.F is not None:
             derived["feature_nn_fn"], derived["feature_nn_idx_fn"] = self._build_searcher_features()
@@ -274,6 +281,9 @@ class PathFinder(nnx.Module):
 
     def _build_feature_fn(self):
         """Differentiable map z -> F"""
+        if self.M is not None:
+            mu_j, B_j = self.mu[...], self.B[...]
+            return jax.jit(lambda z: (z - mu_j) @ B_j)
         decode_gaussians = self._decode_gaussians_fn()
         idx_j, w_j, mu_j, B_j = self.idx[...], self.w[...], self.mu[...], self.B[...]
 
@@ -286,12 +296,15 @@ class PathFinder(nnx.Module):
 
         return project_feature_in_basis
 
-    def _build_searcher_features(self):
-        """Nearest-neighbour index on F. Returns (distances_fn, indices_fn)"""
+    def _build_searcher_features(self, F=None, rows=None):
+        """Nearest-neighbour index on F, or on the given points (``rows`` of F in latent space).
+        Returns (distances_fn, indices_fn)"""
         print(f"{bcolors.OKCYAN}\n###### Building nearest-neighbour index on feature space... ######")
         # np.array (not asarray): a NumPy view of a JAX buffer is read-only, and numba types read-only
         # arrays differently, which makes pynndescent's jitted tree builder fail type inference
-        F = np.array(self.F[...])
+        F = np.array(self.F[...] if F is None else F)
+        if self.M is not None:
+            return self._build_searcher_metric(F, rows)
         if jax.default_backend() == "cpu":
             searcher = pynndescent.NNDescent(F)
             searcher.prepare()
@@ -305,6 +318,49 @@ class PathFinder(nnx.Module):
         else:
             raise ValueError(f"Backend {jax.default_backend()} not supported")
         return feature_nn_fn, feature_nn_idx_fn
+
+    def _build_searcher_metric(self, F, rows=None):
+        """Exact k-NN in the metric of each query's nearest particle, by brute force: d^2 to every particle is
+        vec(M_q).vec(F_j F_j^T) - 2 (x M_q).F_j + const, two matrix products per chunk of queries"""
+        F = jnp.asarray(F, jnp.float32)
+        M = self.M[...] if rows is None else self.M[...][jnp.asarray(rows)]
+        P, F_sq = (F[:, :, None] * F[:, None, :]).reshape(len(F), -1), jnp.sum(F ** 2, -1)
+        k, chunk = self.k, int(np.clip(2 ** 25 // len(F), 8, 1024))
+        mm = partial(jnp.matmul, precision=jax.lax.Precision.HIGHEST)
+
+        @jax.jit
+        def query_chunk(x):
+            Mq = M[jnp.argmin(F_sq[None] - 2.0 * mm(x, F.T), axis=1)]
+            d2 = mm(Mq.reshape(len(x), -1), P.T) - 2.0 * mm(jnp.einsum("qi,qij->qj", x, Mq), F.T)
+            idx = jax.lax.top_k(-d2, k)[1]
+            diff = F[idx] - x[:, None]
+            d = jnp.sqrt(jnp.maximum(jnp.einsum("qki,qij,qkj->qk", diff, Mq, diff), 0.0))
+            order = jnp.argsort(d, axis=1)
+            return jnp.take_along_axis(d, order, 1), jnp.take_along_axis(idx, order, 1)
+
+        def query(x):
+            # Padded to a power of two up to the chunk, so small calls do not pay for a full chunk
+            x = jnp.asarray(x, jnp.float32)
+            n = len(x)
+            c = min(chunk, 1 << int(np.ceil(np.log2(max(n, 1)))))
+            x = jnp.pad(x, ((0, (-n) % c), (0, 0)))
+            out = [query_chunk(x[a:a + c]) for a in range(0, len(x), c)]
+            return tuple(np.concatenate([np.asarray(o[j]) for o in out])[:n] for j in (0, 1))
+
+        return (lambda x: query(x)[0]), (lambda x: query(x)[1])
+
+    def _metric_at(self, x):
+        """Latent metric of the particle nearest each point"""
+        return self.M[...][np.asarray(self.feature_nn_idx_fn(np.ascontiguousarray(x, np.float32)))[:, 0]]
+
+    def _segment_lengths(self, x):
+        """Segment lengths of a polyline in F; in latent space, in the metric at each segment midpoint"""
+        x = np.asarray(x, np.float64)
+        diff = np.diff(x, axis=0)
+        if self.M is None:
+            return np.linalg.norm(diff, axis=-1)
+        M = np.asarray(self._metric_at(0.5 * (x[1:] + x[:-1])), np.float64)
+        return np.sqrt(np.maximum(np.einsum("ni,nij,nj->n", diff, M, diff), 0.0))
 
     def _build_searcher_latent(self):
         """Nearest-neighbour index on Z. Returns (distances_fn, indices_fn)"""
@@ -349,15 +405,16 @@ class PathFinder(nnx.Module):
     # Pipeline                                                           #
     # ------------------------------------------------------------------ #
     def prepare_free_energy_function(self, epochs=200, batch_size=1024, learning_rate=1e-3, grad_penalty=1e-3,
-                                     val_fraction=0.1, log_dir=None, features_energy=True):
+                                     val_fraction=0.1, log_dir=None, features_energy=True, wall_radius_margin=2.0):
         self.prepare_space_cost()
         self.free_energy()
         self.free_energy_function(epochs=epochs, batch_size=batch_size, learning_rate=learning_rate,
-                                  grad_penalty=grad_penalty, val_fraction=val_fraction, log_dir=log_dir)
+                                  grad_penalty=grad_penalty, val_fraction=val_fraction, log_dir=log_dir,
+                                  wall_radius_margin=wall_radius_margin)
         if features_energy:
             self.energy_from_features_function(epochs=epochs, batch_size=batch_size, learning_rate=learning_rate,
                                                grad_penalty=grad_penalty, val_fraction=val_fraction,
-                                               log_dir=log_dir)
+                                               log_dir=log_dir, wall_radius_margin=wall_radius_margin)
 
     def compute_free_energy_at(self, z):
         return self.G_fn(z)
@@ -385,7 +442,8 @@ class PathFinder(nnx.Module):
         data_loader = NumpyGenerator(latent_space).return_grain_dataset(batch_size=batch_size,
                                                                         shuffle=False, preShuffle=False,
                                                                         num_epochs=None, num_workers=0)
-        steps_per_epoch = max(1, int(latent_space.shape[0] / batch_size))
+        # The loader repeats, so the last batch wraps around and every particle is visited
+        steps_per_epoch = max(1, int(np.ceil(latent_space.shape[0] / batch_size)))
 
         # Jitted functions
         decode_gaussians = self._decode_gaussians_fn()
@@ -399,6 +457,7 @@ class PathFinder(nnx.Module):
         # Get Gaussian statistics to compute the variable mobile Gaussians
         print(f"{bcolors.OKCYAN}\n###### Computing Gaussian statistics... ######")
         mean_a = mean_mu = mean_mu_sqr = None
+        n_seen = 0
         with closing(iter(data_loader)) as iter_data_loader:
             for _ in _pbar(range(steps_per_epoch)):
                 (z, _) = next(iter_data_loader)
@@ -411,12 +470,53 @@ class PathFinder(nnx.Module):
                 mean_a  += values.sum(axis=0)
                 mean_mu  += coords.sum(axis=0)
                 mean_mu_sqr += (coords ** 2).sum(axis=0)
-        mean_a = mean_a / steps_per_epoch
-        spread = np.sqrt(np.maximum(mean_mu_sqr / steps_per_epoch - (mean_mu / steps_per_epoch ) ** 2, 0)).sum(axis=-1)
+                n_seen += coords.shape[0]
+        mean_a = mean_a / n_seen
+        spread = np.sqrt(np.maximum(mean_mu_sqr / n_seen - (mean_mu / n_seen) ** 2, 0)).sum(axis=-1)
         idx = np.sort(np.argsort(-spread)[:max_points])  # Most variable Gaussian indices
         w = mean_a[idx]
         w = (w / np.linalg.norm(w)).astype(np.float32)
         idx_j, w_j = jnp.asarray(idx, jnp.int32), jnp.asarray(w)
+
+        if self.config["space"] == "latent":
+            # Pullback metric of the same weighted coordinates, G = J^T J, with one JVP per latent axis. Per
+            # particle: FiLM heads centre the batch with a stop_gradient, which cancels a tangent shared by the batch
+            def jacobian(zi):
+                jvp = jax.linearize(lambda q: raw_gaussian_features(q[None])[0], zi)[1]
+                return jax.lax.map(jvp, jnp.eye(zi.shape[0], dtype=zi.dtype))
+
+            @jax.jit
+            def latent_metric(z):
+                J = jax.vmap(jacobian)(z)
+                return jnp.einsum("bkf,blf->bkl", J, J)
+
+            print(f"{bcolors.OKCYAN}\n###### Computing latent metric... ######")
+            Gz = np.empty((len(latent_space), self.lat_dim, self.lat_dim), np.float32)
+            with closing(iter(data_loader)) as iter_data_loader:
+                for _ in _pbar(range(steps_per_epoch)):
+                    (z, idx_batch) = next(iter_data_loader)
+                    Gz[idx_batch] = np.asarray(latent_metric(z))
+
+            # F: latents scaled by the mean metric, on principal axes up to 98% of the variance (as the PCA)
+            lam, U = np.linalg.eigh(Gz.mean(0, dtype=np.float64))
+            keep = lam > 1e-6 * lam.max()
+            P, P_inv = U[:, keep] * np.sqrt(lam[keep]), (U[:, keep] / np.sqrt(lam[keep])).T
+            mu = latent_space.mean(0, dtype=np.float64)
+            var, R = np.linalg.eigh(np.atleast_2d(np.cov(((latent_space - mu) @ P).T)))
+            n_comp = int(np.searchsorted(np.cumsum(var[::-1]) / var.sum(), 0.98)) + 1
+            R = R[:, ::-1][:, :n_comp]
+            P, P_inv = P @ R, R.T @ P_inv
+            print(f"latent metric rank {int(keep.sum())} of {self.lat_dim}, {n_comp} components")
+
+            self._allocate(feat_dim=n_comp)
+            self.idx[...], self.w[...] = idx_j, w_j
+            self.mu[...], self.B[...] = jnp.asarray(mu, jnp.float32), jnp.asarray(P, jnp.float32)
+            self.M[...] = jnp.asarray(np.einsum("ik,nkl,jl->nij", P_inv, Gz, P_inv), jnp.float32)
+            self.F[...] = jnp.asarray((latent_space - mu) @ P, jnp.float32)
+            feature_nn_fn, feature_nn_idx_fn = self._build_searcher_features()
+            self._derived.value.update(feature_fn=self._build_feature_fn(), feature_nn_fn=feature_nn_fn,
+                                       feature_nn_idx_fn=feature_nn_idx_fn)
+            return
 
         # PCA basis on the Gaussians: compute feature to train the basis
         print(f"{bcolors.OKCYAN}\n###### Computing Gaussian features... ######")
@@ -431,7 +531,7 @@ class PathFinder(nnx.Module):
         pca = PCA(n_components=96, svd_solver='randomized', copy=False)
         pca.fit(features)
         var = np.cumsum(pca.explained_variance_ratio_)
-        n_comp = int(np.searchsorted(var, 0.98)) + 1
+        n_comp = min(int(np.searchsorted(var, 0.98)) + 1, len(var))
         if n_comp >= len(var):
             print(f"WARNING: {len(var)} components reach only {var[-1]:.3f} "
                 f"variance -- raise n_comp_max")
@@ -457,38 +557,43 @@ class PathFinder(nnx.Module):
         feature_nn_fn, feature_nn_idx_fn = self._build_searcher_features()
         self._derived.value.update(feature_fn=feature_fn, feature_nn_fn=feature_nn_fn, feature_nn_idx_fn=feature_nn_idx_fn)
 
-    def intrinsic_dimension(self, n_sample=20_000, discard=0.10):
-        # TwoNN estimator (Facco et al. 2017)
-        F = np.asarray(self.F[...])
+    def intrinsic_dimension(self, n_sample=20_000, k_range=(10, 20), F=None, nn_fn=None):
+        # Levina-Bickel MLE, pooling the inverse over particles (MacKay & Ghahramani)
+        F = np.asarray(self.F[...]) if F is None else F
         s = np.random.choice(len(F), min(n_sample, len(F)), replace=False)
-        d = self.feature_nn_fn(F[s])
-        r1, r2 = d[:, 1], d[:, 2]
-
-        ok = (r1 > 0) & np.isfinite(r2)
-        mu = np.sort(r2[ok] / r1[ok])
-        mu = mu[mu > 1.0]
-        mu = mu[:int(len(mu) * (1 - discard))]
-
-        Fcdf = np.arange(1, len(mu) + 1) / (len(mu) + 1)
-        x, y = np.log(mu), -np.log1p(-Fcdf)
-        self.intrinsic_dim[...] = jnp.asarray(float((x @ y) / (x @ x)), jnp.float32)
+        d = (self.feature_nn_fn if nn_fn is None else nn_fn)(F[s])
+        k_hi = min(k_range[1], d.shape[1] - 1)
+        log_r = np.log(d[d[:, 1] > 0, 1:k_hi + 1])
+        dims = [1.0 / np.mean(log_r[:, k - 1] - log_r[:, :k - 1].mean(1)) for k in range(min(k_range[0], k_hi), k_hi + 1)]
+        self.intrinsic_dim[...] = jnp.asarray(float(np.mean(dims)), jnp.float32)
         return float(self.intrinsic_dim[...])
 
     def free_energy(self, kT=1.0, intrinsic_dim=None, batch_size=64):
         from hax.generators import NumpyGenerator  # lazy: hax.generators imports hax.utils
 
+        # Repeated particles (identical features) would pile up point masses, so the density counts each once
+        F_all = np.asarray(self.F[...])
+        F, rows, inverse = np.unique(F_all, axis=0, return_index=True, return_inverse=True)
+        tied = len(F) < len(F_all)
+        if tied:
+            print(f"WARNING: {len(F_all) - len(F)} particles repeat another particle's features exactly and are "
+                  f"counted once: check the stack for duplicated particles")
+            inverse = inverse.reshape(-1)
+        else:
+            F, inverse = F_all, np.arange(len(F_all))
+
         # Compute intrinsic dimension to correct the free energy
+        nn_fn = self._build_searcher_features(F, rows)[0] if tied else self.feature_nn_fn
         if intrinsic_dim is None:
-            intrinsic_dim = self.intrinsic_dimension()
+            intrinsic_dim = self.intrinsic_dimension(F=F, nn_fn=nn_fn)
         else:
             self.intrinsic_dim[...] = jnp.asarray(float(intrinsic_dim), jnp.float32)
-        F = np.asarray(self.F[...])
 
         # Prepare data loader
         data_loader = NumpyGenerator(F).return_grain_dataset(batch_size=batch_size,
                                                              shuffle=False, preShuffle=False,
                                                              num_epochs=None, num_workers=0)
-        steps_per_epoch = max(1, int(F.shape[0] / batch_size))
+        steps_per_epoch = max(1, int(np.ceil(F.shape[0] / batch_size)))
 
         # Get distaces to furthes neighbors
         print(f"{bcolors.OKCYAN}\n###### Computing k-NN free energy... ######")
@@ -496,8 +601,8 @@ class PathFinder(nnx.Module):
         with closing(iter(data_loader)) as iter_data_loader:
             for _ in _pbar(range(steps_per_epoch)):
                 (F_batch, idx) = next(iter_data_loader)
-                d = self.feature_nn_fn(F_batch)
-                r_k[idx] = d[:, -1]
+                d = nn_fn(F_batch)
+                r_k[idx] = d[:, self.k - 1]
 
         if (r_k <= 0).any():
             n_dup = int((r_k <= 0).sum())
@@ -506,10 +611,10 @@ class PathFinder(nnx.Module):
 
         # log of the unit-ball volume in d_eff dimensions
         log_V = 0.5 * intrinsic_dim * np.log(np.pi) - gammaln(0.5 * intrinsic_dim + 1)
-        logp = np.log(self.k) - np.log(len(F)) - log_V - intrinsic_dim * np.log(r_k)
+        logp = np.log(self.k - 1) - np.log(len(F)) - log_V - intrinsic_dim * np.log(r_k)
 
         # Compute free energy
-        G = -kT * logp
+        G = -kT * logp[inverse]
         self.G[...] = jnp.asarray(G - np.percentile(G, 1), jnp.float32)
 
     # ------------------------------------------------------------------ #
@@ -539,11 +644,14 @@ class PathFinder(nnx.Module):
             if val_fn is not None:
                 val = {k: float(v) for k, v in val_fn().items()}
                 metric = val[next(iter(tags))]
-                if metric < best_val - min_delta:
-                    best_val, best_epoch, stale = metric, epoch, 0
-                    best_state = jax.tree.map(lambda x: x, nnx.state(model, nnx.Param))
-                else:
-                    stale += 1
+                # Only once the cosine schedule has decayed halfway: a high-rate snapshot, kept as the best or
+                # stopped at, leaves sparse regions such as barriers unfitted
+                if epoch + 1 >= epochs // 2:
+                    if metric < best_val - min_delta:
+                        best_val, best_epoch, stale = metric, epoch, 0
+                        best_state = jax.tree.map(lambda x: x, nnx.state(model, nnx.Param))
+                    else:
+                        stale += 1
 
             if writer is not None:
                 for k, tag in tags.items():
@@ -567,7 +675,8 @@ class PathFinder(nnx.Module):
 
     def _fit_energy_head(self, name, tag, X_all, Y_all, epochs, batch_size, learning_rate, weight_decay,
                          grad_penalty, val_fraction, clip_percentiles, patience, min_delta, log_dir,
-                         wall, wall_height, wall_radius_percentile, wall_radius_margin, neg_weight, neg_sigma):
+                         wall, wall_height, wall_radius_percentile, wall_radius_margin, neg_weight, neg_sigma,
+                         isotropic=False):
         """Fit an EnergyHead Y = f(X). Returns (model, x_mean, x_std, y_mean, y_std)"""
         from hax.metrics import JaxSummaryWriter
 
@@ -580,6 +689,9 @@ class PathFinder(nnx.Module):
             lo, hi = np.percentile(Y_all, clip_percentiles)
             Y_all = np.clip(Y_all, lo, hi)
         x_mean, x_std = X_all.mean(0), X_all.std(0) + 1e-8
+        if isotropic:
+            # One scale for a metric space: per-axis scaling would blow thin axes up to the size of the others
+            x_std = np.full_like(x_std, x_std.max())
         y_mean, y_std = Y_all.mean(), Y_all.std() + 1e-8
         X_all = (X_all - x_mean) / x_std
         Y_all = (Y_all - y_mean) / y_std
@@ -651,13 +763,18 @@ class PathFinder(nnx.Module):
             return {"loss": total_loss / steps_per_epoch, "mse": jnp.mean(mses)}
 
         @nnx.jit
-        def validation(model):
-            mse = jnp.mean((model(X_val) - Y_val) ** 2)
+        def validation(model, x, y):
+            return jnp.sum((model(x) - y) ** 2)
+
+        def val_fn():
+            # Batched so the compiled shape does not grow with the particle count
+            mse = sum(validation(model, X_val[i:i + batch_size], Y_val[i:i + batch_size])
+                      for i in range(0, n_val, batch_size)) / n_val
             return {"mse": mse, "loss": mse}
 
         self._fit_loop(name, epochs, steps_per_epoch,
                        lambda key: train_epoch(model, optimizer, key),
-                       (lambda: validation(model)) if n_val > 0 else None,
+                       val_fn if n_val > 0 else None,
                        model, writer,
                        {"mse": f"Fit MSE ({tag})", "loss": f"Training loss ({tag})"},
                        patience, min_delta)
@@ -672,7 +789,7 @@ class PathFinder(nnx.Module):
                              learning_rate=1e-3, weight_decay=1e-4, grad_penalty=1e-3,
                              val_fraction=0.1, clip_percentiles=(1.0, 99.9), patience=15, min_delta=1e-4,
                              log_dir=None, wall=True, wall_height=None, wall_radius_percentile=98.0,
-                             wall_radius_margin=1.25, neg_weight=0.1, neg_sigma=(1.0, 3.0)):
+                             wall_radius_margin=2.0, neg_weight=0.1, neg_sigma=(1.0, 3.0)):
         """Fit a small MLP so that G = f(z), saturating to ``wall_height`` outside the latent data"""
         if self.G is None or float(jnp.sum(jnp.abs(self.G[...]))) == 0.0:
             raise RuntimeError("Call free_energy() before free_energy_function()")
@@ -694,7 +811,7 @@ class PathFinder(nnx.Module):
                                       learning_rate=1e-3, weight_decay=1e-4, grad_penalty=1e-3,
                                       val_fraction=0.1, clip_percentiles=(1.0, 99.9), patience=15, min_delta=1e-4,
                                       log_dir=None, wall=True, wall_height=None, wall_radius_percentile=98.0,
-                                      wall_radius_margin=1.25, neg_weight=0.1, neg_sigma=(1.0, 3.0)):
+                                      wall_radius_margin=2.0, neg_weight=0.1, neg_sigma=(1.0, 3.0)):
         """Fit a small MLP so that E = f(F): the free energy predicted from the Gaussian features directly,
         saturating to ``wall_height`` outside the feature data"""
         if self.F is None:
@@ -706,7 +823,7 @@ class PathFinder(nnx.Module):
             "feature energy function", "FreeEnergyMLP F", self.F[...], self.G[...],
             epochs, batch_size, learning_rate, weight_decay, grad_penalty, val_fraction, clip_percentiles,
             patience, min_delta, log_dir, wall, wall_height, wall_radius_percentile, wall_radius_margin,
-            neg_weight, neg_sigma)
+            neg_weight, neg_sigma, isotropic=True)
 
         self.E_model = model
         self.F_mean[...], self.F_std[...] = jnp.asarray(F_mean, jnp.float32), jnp.asarray(F_std, jnp.float32)
@@ -884,6 +1001,76 @@ class PathFinder(nnx.Module):
         chosen = np.asarray(chosen, np.int64)
         return chosen, E[chosen], None
 
+    def watershed_basins(self, persistence=1.0, max_energy=None, energies=None, smooth=True, batch_size=4096):
+        """Basins found from the landscape, without giving their number: every particle descends the k-NN graph
+        to a local minimum, and a basin is merged into its neighbour when the col between them is less than
+        ``persistence`` above its bottom (ToMATo), or when its bottom is more than ``max_energy`` above the
+        deepest bottom. Returns (basin of each particle, deepest basin first; bottom particle of each basin)"""
+        F = np.asarray(self.F[...], np.float32)
+        E = self.feature_energies(batch_size) if energies is None else np.asarray(energies, np.float32)
+        if E.shape[0] != len(F):
+            raise ValueError(f"energies has {E.shape[0]} entries, expected {len(F)}")
+        nn = np.empty((len(F), self.k), np.int64)
+        for start in range(0, len(F), batch_size):
+            nn[start:start + batch_size] = np.asarray(self.feature_nn_idx_fn(F[start:start + batch_size]))
+        if smooth:
+            E = E[nn].mean(axis=1)
+
+        # Steepest descent; ranks break ties between equal energies, so the pointers cannot cycle
+        n = len(E)
+        rank = np.empty(n, np.int64)
+        rank[np.argsort(E, kind="stable")] = np.arange(n)
+        cand = np.c_[np.arange(n), nn]
+        parent = cand[np.arange(n), np.argmin(rank[cand], axis=1)]
+        while not np.array_equal(parent[parent], parent):
+            parent = parent[parent]
+        minima, lab = np.unique(parent, return_inverse=True)
+        lab, M = lab.reshape(-1), len(minima)
+
+        def min_by_key(key, val):
+            order = np.lexsort((val, key))
+            key, val = key[order], val[order]
+            first = np.ones(len(key), bool)
+            first[1:] = key[1:] != key[:-1]
+            return key[first], val[first]
+
+        # Col between two neighbouring basins: the higher end of the lowest edge joining them
+        keys, cols = np.empty(0, np.int64), np.empty(0, E.dtype)
+        for start in range(0, n, batch_size):
+            a = np.broadcast_to(lab[start:start + batch_size, None], nn[start:start + batch_size].shape)
+            b = lab[nn[start:start + batch_size]]
+            s = np.maximum(E[start:start + batch_size, None], E[nn[start:start + batch_size]])
+            cross = a != b
+            key = np.minimum(a, b)[cross] * M + np.maximum(a, b)[cross]
+            keys, cols = min_by_key(np.r_[keys, key], np.r_[cols, s[cross]])
+
+        # Merge in order of increasing col; the deeper basin keeps the name (elder rule)
+        bottom, root = E[minima].tolist(), list(range(M))
+        floor = min(bottom)
+
+        def find(i):
+            while root[i] != i:
+                root[i] = root[root[i]]
+                i = root[i]
+            return i
+
+        for key, col in zip(keys[np.argsort(cols, kind="stable")].tolist(), np.sort(cols, kind="stable").tolist()):
+            i, j = find(key // M), find(key % M)
+            if i == j:
+                continue
+            hi, lo = (i, j) if bottom[i] > bottom[j] else (j, i)
+            if col - bottom[hi] < persistence or (max_energy is not None and bottom[hi] - floor > max_energy):
+                root[hi] = lo
+
+        final = np.asarray([find(i) for i in range(M)])
+        basins = np.unique(final)
+        basins = basins[np.argsort(E[minima[basins]])]
+        relabel = np.empty(M, np.int64)
+        relabel[basins] = np.arange(len(basins))
+        print(f"{M} local minima merged into {len(basins)} basins (persistence {persistence:g} kT"
+              + (f", bottoms within {max_energy:g} kT)" if max_energy is not None else ")"))
+        return relabel[final][lab], minima[basins]
+
     def _path_profile(self, path, E_floor, quad):
         d = self.config["feat_dim"]
         pj = jnp.asarray(path, jnp.float32)
@@ -892,22 +1079,149 @@ class PathFinder(nnx.Module):
         seg = u[:, None, :] + t[None, :, None] * (v - u)[:, None, :]
         fv = jnp.maximum(self.compute_energy_from_features_at(seg.reshape(-1, d)).reshape(-1, quad).mean(-1)
                          - E_floor, 0.0)
-        edge = jnp.linalg.norm(v - u, axis=-1) * fv
+        length = jnp.linalg.norm(v - u, axis=-1) if self.M is None else jnp.asarray(self._segment_lengths(path))
+        edge = length * fv
         cum = jnp.concatenate([jnp.zeros(1), jnp.cumsum(edge)])
         energy = self.compute_energy_from_features_at(pj) - E_floor
         return np.asarray(energy), np.asarray(cum)
 
+    def energy_uncertainty(self, F, kT=1.0, terms=False):
+        """Local RMSE of the k-NN energy at F: sampling variance plus the averaging bias on the tangent plane"""
+        x = np.ascontiguousarray(F, np.float32)
+        r, idx = np.asarray(self.feature_nn_fn(x))[:, -1], np.asarray(self.feature_nn_idx_fn(x))
+        near = np.asarray(self.F[...])[idx]
+        diff, d = near - near.mean(1, keepdims=True), float(self.intrinsic_dim[...])
+        if self.M is not None:
+            # Coordinates orthonormal in the metric of the k-NN search, without the directions it ignores
+            lam, U = np.linalg.eigh(np.asarray(self.M[...])[idx[:, 0]])
+            s = np.sqrt(np.where(lam > 1e-6 * lam.max(-1, keepdims=True), lam, 0.0))
+            diff = np.einsum("nkd,nde->nke", diff, U * s[:, None])
+        T = np.linalg.svd(diff, full_matrices=False)[2][:, :max(1, round(d))]
+        if self.M is not None:
+            T = np.einsum("nme,nde->nmd", T * np.divide(1.0, s, out=np.zeros_like(s), where=s > 0)[:, None], U)
+        grad_fn = jax.grad(lambda p: self.compute_energy_from_features_at(p[None])[0])
+        g, h = jax.vmap(jax.vmap(lambda p, t: jax.jvp(grad_fn, (p,), (t,)), (None, 0)))(x, T)
+        lap, slope2 = np.sum(h * T, (1, 2)), np.sum(np.sum(g * T, -1) ** 2, -1)
+        bias = r ** 2 / (2.0 * (d + 2.0)) * (lap - slope2 / kT)
+        U = np.sqrt(kT ** 2 * polygamma(1, self.k - 1) + bias ** 2)
+        return (U, dict(r_k=r, lap=lap, grad2=slope2, bias=bias)) if terms else U
+
     def _path_to_latent(self, path, latent_init, latent_goal):
         particle_idx = np.asarray(self.feature_nn_idx_fn(np.ascontiguousarray(path, np.float32)))[:, 0]
+        if self.M is not None:
+            # Exact inverse of z -> F; the directions the structure ignores come from the nearest particle
+            path_latent = np.asarray(self.latent_space[...])[particle_idx] + (
+                np.asarray(path) - np.asarray(self.F[...])[particle_idx]) @ np.linalg.pinv(np.asarray(self.B[...]))
+            path_latent[0], path_latent[-1] = np.asarray(latent_init), np.asarray(latent_goal)
+            return path_latent.astype(np.float32), particle_idx
         keep = np.concatenate([[True], particle_idx[1:] != particle_idx[:-1]])
         particle_idx = particle_idx[keep]
         path_latent = np.asarray(self.latent_space[...])[particle_idx]
         path_latent[0], path_latent[-1] = np.asarray(latent_init), np.asarray(latent_goal)
         return path_latent, particle_idx
 
+    def refine_string(self, path, *, n_images=100, dt=None, max_iters=20000, tol=1e-3, metric_every=500,
+                      off_data=1.0):
+        """Zero-temperature string (E, Ren & Vanden-Eijnden 2007) on E(F) with fixed ends"""
+        energy_fn = self.compute_energy_from_features_at
+        grad_fn = jax.grad(lambda x: energy_fn(x).sum())
+        free = jnp.ones((n_images, 1)).at[jnp.array([0, -1])].set(0.0)
+        F = self.F[...]
+
+        def resample(x, M):
+            seg = x[1:] - x[:-1]
+            h = (jnp.linalg.norm(seg, axis=-1) if M is None else
+                 jnp.sqrt(jnp.maximum(jnp.einsum("ni,nij,nj->n", seg, 0.5 * (M[1:] + M[:-1]), seg), 0.0)))
+            s = jnp.concatenate([jnp.zeros(1), jnp.cumsum(h)])
+            t = jnp.linspace(0.0, s[-1], n_images)
+
+            # Monotone cubic (PCHIP) through the images
+            h = jnp.maximum(h, 1e-12)[:, None]
+            d = seg / h
+            w1, w2 = 2 * h[1:] + h[:-1], h[1:] + 2 * h[:-1]
+            same = d[:-1] * d[1:] > 0
+            inner = (w1 + w2) / (w1 / jnp.where(same, d[:-1], 1.0) + w2 / jnp.where(same, d[1:], 1.0))
+            m = jnp.concatenate([d[:1], jnp.where(same, inner, 0.0), d[-1:]])
+            i = jnp.clip(jnp.searchsorted(s, t, side="right") - 1, 0, len(x) - 2)
+            u = ((t - s[i]) / h[i, 0])[:, None]
+            return ((2 * u ** 3 - 3 * u ** 2 + 1) * x[i] + (u ** 3 - 2 * u ** 2 + u) * h[i] * m[i]
+                    + (3 * u ** 2 - 2 * u ** 3) * x[i + 1] + (u ** 3 - u ** 2) * h[i] * m[i + 1])
+
+        def neighbours(x, k=16):
+            """Nearest particles of each point (n, k, d) and the distance to the closest"""
+            near = F[np.asarray(self.feature_nn_idx_fn(np.ascontiguousarray(x, np.float32)))[:, :k]]
+            return near, jnp.linalg.norm(near - jnp.asarray(x)[:, None], axis=-1).min(1)
+
+        def refresh(x):
+            M = None if self.M is None else self._metric_at(np.asarray(x))
+            return M, None if M is None else jnp.linalg.pinv(M, hermitian=True), neighbours(x)[0]
+
+        x = jnp.asarray(path, jnp.float32)
+        x = resample(x, refresh(x)[0])
+        M, M_inv, near = refresh(x)
+        sample = F[np.random.default_rng(0).choice(len(F), min(2000, len(F)), replace=False)]
+        spacing = float(np.percentile(np.linalg.norm(neighbours(sample, 2)[0][:, 1] - sample, axis=-1), 99))
+        radius = None if off_data is None else off_data * max(spacing, float(neighbours(x)[1].max()))
+
+        # Explicit Euler step from the stiffest Hessian along the initial string
+        if dt is None:
+            hess = jax.vmap(jax.hessian(lambda p: energy_fn(p[None])[0]))(x)
+            stiff = jnp.linalg.eigvalsh(hess) if M is None else np.linalg.eigvals(np.asarray(M_inv @ hess))
+            dt = 0.5 / float(np.abs(stiff).max())
+
+        @jax.jit
+        def run(x, M, M_inv, near, n_iters):
+            def body(s):
+                x, it, _, _ = s
+                g = free * grad_fn(x)
+                if M_inv is not None:
+                    g = jnp.einsum("nij,nj->ni", M_inv, g)
+                x_new = resample(x - dt * g, M)
+                if radius is not None:
+                    # Images farther than the radius from their nearest particle are pulled back to it
+                    diff = x_new[:, None] - near
+                    dist = jnp.linalg.norm(diff, axis=-1)
+                    j, n = jnp.argmin(dist, axis=1), jnp.arange(n_images)
+                    scale = jnp.minimum(radius / jnp.maximum(dist[n, j], 1e-12), 1.0)
+                    pulled = near[n, j] + diff[n, j] * scale[:, None]
+                    x_new = jnp.where(free > 0, pulled, x_new)
+
+                # Movement across the path: sliding along it is undone by the resampling and is not progress
+                move, tan = x_new - x, jnp.gradient(x, axis=0)
+                tan_m = tan if M is None else jnp.einsum("nij,nj->ni", M, tan)
+                along = jnp.sum(move * tan_m, -1) / jnp.maximum(jnp.sum(tan * tan_m, -1), 1e-20)
+                step = dt * jnp.linalg.norm(g, axis=-1).max()
+                res = jnp.linalg.norm(move - along[:, None] * tan, axis=-1).max() / step
+                return x_new, it + 1, res, step
+
+            return jax.lax.while_loop(lambda s: (s[2] > tol) & (s[1] < n_iters), body,
+                                      (x, jnp.int32(0), jnp.float32(jnp.inf), jnp.float32(0.0)))
+
+        iters = 0
+        while iters < max_iters:
+            x_old = x
+            x, n, res, step = run(x, M, M_inv, near, min(metric_every, max_iters - iters))
+            iters += int(n)
+            if int(n) == metric_every:
+                res = float(jnp.linalg.norm(x - x_old, axis=-1).max() / (int(n) * step))
+
+            # Within an iteration
+            if float(res) <= tol and int(n) in (1, metric_every):
+                break
+            M, M_inv, near = refresh(x)
+        else:
+            print(f"WARNING: string not converged after {max_iters} iterations (residual {float(res):.2g} > {tol:g})")
+
+        x = np.ascontiguousarray(x, np.float32)
+        off = float(neighbours(x)[1].max())
+        if off > spacing:
+            print(f"WARNING: string is {off:.3g} from the nearest particle at its farthest (99% of the particle "
+                  f"spacings are below {spacing:.3g}); its path and barriers are unreliable there")
+        return x
+
     def plan_trrt(self, latent_init, latent_goal, *, max_nodes=20000, max_iters=20000, batch=128, step=None,
                   goal_tol=None, goal_bias=0.05, T0=1e-2, T_rate=0.1, rho=0.1, max_T_step=4, tau=None,
-                  tau_percentile=99.0, quad=8, adaptive_bounding_box=True, box_margin=2.0):
+                  tau_percentile=99.0, quad=8, adaptive_bounding_box=True, box_margin=2.0, refine=False):
         # Initialization: the query latents are mapped to FEATURE space, where the tree is grown
         latent_init = jnp.asarray(latent_init, jnp.float32).reshape(self.lat_dim)
         latent_goal = jnp.asarray(latent_goal, jnp.float32).reshape(self.lat_dim)
@@ -949,13 +1263,14 @@ class PathFinder(nnx.Module):
         idx = np.asarray(idx[::-1])
         path = np.asarray(nodes)[idx]
         path = np.concatenate([path, np.asarray(features_goal)[None]])
+        path_raw, path = path, self.refine_string(path) if refine else path
 
         energy, cum = self._path_profile(path, E_floor, quad)
         path_latent, particle_idx = self._path_to_latent(path, latent_init, latent_goal)
 
         info = dict(nodes=int(count), batches=int(iters), samples=int(iters) * batch, final_T=float(T),
-                    particle_idx=particle_idx, path_features=path, energy_cum=np.asarray(cum),
-                    energy_floor=E_floor, tau=tau, T_max=T_max)
+                    particle_idx=particle_idx, path_features=path, path_features_raw=path_raw,
+                    energy_cum=np.asarray(cum), energy_floor=E_floor, tau=tau, T_max=T_max)
         return path_latent, energy, cum, info
 
     @staticmethod
@@ -984,18 +1299,24 @@ class PathFinder(nnx.Module):
 
     @staticmethod
     @partial(jax.jit, static_argnames=("chunk", "quad"))
-    def _edge_segments_fmt(nodes, near, start, *, chunk, quad):
+    def _edge_segments_fmt(nodes, near, start, metric=None, *, chunk, quad):
         # Step1: Get closest points Q_new to each node Q_near
         Q_near = jax.lax.dynamic_slice_in_dim(nodes, start, chunk)
-        Q_new = nodes[jax.lax.dynamic_slice_in_dim(near, start, chunk)]
+        near = jax.lax.dynamic_slice_in_dim(near, start, chunk)
+        Q_new = nodes[near]
 
         # Step 2: Draw n samples (quad) along the segment Q_near -> Q_new
         t = (jnp.arange(quad) + 0.5) / quad
         diff = Q_new - Q_near[:, None, :]
         seg = Q_near[:, None, None, :] + t[None, None, :, None] * diff[:, :, None, :]
 
-        # Step 4: Compute the distance of the segment Q_near -> Q_new
-        return seg.reshape(-1, nodes.shape[-1]), jnp.linalg.norm(diff, axis=-1)
+        # Step 4: Compute the distance of the segment Q_near -> Q_new (latent space: mean of both end metrics)
+        if metric is None:
+            return seg.reshape(-1, nodes.shape[-1]), jnp.linalg.norm(diff, axis=-1)
+        M_near = jax.lax.dynamic_slice_in_dim(metric, start, chunk)
+        dist = 0.5 * (jnp.sqrt(jnp.maximum(jnp.einsum("cki,cij,ckj->ck", diff, M_near, diff), 0.0))
+                      + jnp.sqrt(jnp.maximum(jnp.einsum("cki,ckij,ckj->ck", diff, metric[near], diff), 0.0)))
+        return seg.reshape(-1, nodes.shape[-1]), dist
 
     @staticmethod
     @jax.jit
@@ -1008,13 +1329,16 @@ class PathFinder(nnx.Module):
         blocked = fv.max(-1) > cmax
         return jnp.where(blocked, jnp.inf, cost_edge), jnp.where(blocked, jnp.inf, fv.max(-1) - E_floor)
 
-    def _edge_costs_fmt(self, nodes, near, E_floor, cmax, eps, *, quad, chunk):
+    def _edge_costs_fmt(self, nodes, near, E_floor, cmax, eps, *, quad, chunk, metric=None):
+        # Chunks looped in Python: fused into one jitted map, the energy head took >20 min to compile on GPU
         n, k = near.shape
         pad = (-n) % chunk
         nodes, near = jnp.pad(nodes, ((0, pad), (0, 0))), jnp.pad(near, ((0, pad), (0, 0)))
+        if metric is not None:
+            metric = jnp.pad(metric, ((0, pad), (0, 0), (0, 0)))
         cost_edge, barrier_edge = [], []
         for start in range(0, n + pad, chunk):
-            seg, dist = self._edge_segments_fmt(nodes, near, start, chunk=chunk, quad=quad)
+            seg, dist = self._edge_segments_fmt(nodes, near, start, metric, chunk=chunk, quad=quad)
 
             # Step 3: Compute the cost value (energy) at the n samples along the segments Q_near -> Q_new
             fv = jnp.concatenate([self.compute_energy_from_features_at(seg[i:i + 4096])
@@ -1080,12 +1404,17 @@ class PathFinder(nnx.Module):
         n_samples = min(int(n_samples), F.shape[0])
         seed = jax.random.PRNGKey(random.randint(0, 2 ** 32 - 1))
         if sample_particles:
-            Q_rand = F[jax.random.choice(seed, F.shape[0], (n_samples,), replace=False)]
+            sel = jax.random.choice(seed, F.shape[0], (n_samples,), replace=False)
+            Q_rand = F[sel]
         else:
             features_lo, features_hi = F.min(0), F.max(0)
             Q_rand = features_lo + (features_hi - features_lo) * jax.random.uniform(seed, (n_samples, d))
         nodes = jnp.concatenate([features_end, Q_rand])
         N = nodes.shape[0]
+        metric = None
+        if self.M is not None:
+            metric = jnp.concatenate([self._metric_at(features_end),
+                                      self.M[...][sel] if sample_particles else self._metric_at(Q_rand)])
 
         E_floor, E_ceiling = self._feature_energy_stats(tau_percentile)
         tau = (E_ceiling - E_floor) if tau is None else float(tau)
@@ -1101,7 +1430,8 @@ class PathFinder(nnx.Module):
         near = self._knn_graph_fmt(nodes, k=k, chunk=chunk)
 
         # Compute edge cost and barrier
-        cost_edge, barrier_edge = self._edge_costs_fmt(nodes, near, E_floor, cmax, eps, quad=quad, chunk=chunk)
+        cost_edge, barrier_edge = self._edge_costs_fmt(nodes, near, E_floor, cmax, eps, quad=quad, chunk=chunk,
+                                                       metric=metric)
 
         # Get source, destination and weights for the undirected graph (each edge is bidirectional)
         src = jnp.repeat(jnp.arange(N, dtype=jnp.int32), k)  # src[i·k + j] = i
@@ -1113,7 +1443,7 @@ class PathFinder(nnx.Module):
         return nodes, src_e, dst_e, w_e, b_e, k, E_floor, tau
 
     def plan_fmt(self, latent_init, latent_goal, *, n_samples=20000, k=None, quad=8, tau=None,
-                 tau_percentile=99.0, eps=1e-3, chunk=512, max_iters=None, sample_particles=True):
+                 tau_percentile=99.0, eps=1e-3, chunk=512, max_iters=None, sample_particles=True, refine=False):
         # Initialization
         latent_init = jnp.asarray(latent_init, jnp.float32).reshape(self.lat_dim)
         latent_goal = jnp.asarray(latent_goal, jnp.float32).reshape(self.lat_dim)
@@ -1132,13 +1462,15 @@ class PathFinder(nnx.Module):
         # Get the best path indices
         idx = self._trace_fmt(np.asarray(parent), 0, goal_idx)
         path = np.asarray(nodes)[idx]
+        path_raw, path = path, self.refine_string(path) if refine else path
 
         # Compute energy profile along path and nodes in latent space
         energy, cum = self._path_profile(path, E_floor, quad)
         path_latent, particle_idx = self._path_to_latent(path, latent_init, latent_goal)
 
         info = dict(nodes=int(N), k=int(k), iters=int(iters), particle_idx=particle_idx, path_features=path,
-                    energy_cum=cum, energy_floor=E_floor, tau=tau, graph_cost=float(cost_value[goal_idx]),
+                    path_features_raw=path_raw, energy_cum=cum, energy_floor=E_floor, tau=tau,
+                    graph_cost=float(cost_value[goal_idx]),
                     node_idx=idx)
         return path_latent, energy, cum, info
 
@@ -1223,11 +1555,9 @@ class PathFinder(nnx.Module):
 
     def plan_fmt_multi(self, latents, *, weight="barrier", visit_once=False, n_samples=20000, k=None, quad=8,
                        tau=None, tau_percentile=99.0, eps=1e-3, chunk=512, max_iters=None, sample_particles=True,
-                       max_exact=12):
-        """Route through all basins in ``latents`` (K, lat_dim) on one FMT graph. ``weight`` is "barrier"
-        (minimax barrier between basins) or "cost" (integrated cost). The basins are joined by the minimum
-        spanning tree of the pairwise weights, walked end to end (side branches backtracked); with
-        ``visit_once`` the exact visit-once order is used instead (Held-Karp up to ``max_exact`` basins)"""
+                       max_exact=12, refine=False):
+        """Route through all basins in ``latents`` (K, lat_dim) on one FMT graph.
+        With ``refine``, each leg is refined with ``refine_string``"""
         if weight not in ("barrier", "cost"):
             raise ValueError(f"weight must be 'barrier' or 'cost', got {weight!r}")
         latents = jnp.asarray(latents, jnp.float32).reshape(-1, self.lat_dim)
@@ -1290,15 +1620,19 @@ class PathFinder(nnx.Module):
             idx.extend(leg(i, j)[1:].tolist())
             stop_pos.append(len(idx) - 1)
         idx = np.asarray(idx)
-        path = np.asarray(nodes)[idx]
+        path = path_raw = np.asarray(nodes)[idx]
+        if refine:
+            refined = [self.refine_string(path[a:b + 1]) for a, b in zip(stop_pos[:-1], stop_pos[1:])]
+            path = np.concatenate([refined[0][:1]] + [r[1:] for r in refined])
+            stop_pos = np.cumsum([0] + [len(r) - 1 for r in refined]).tolist()
 
         energy, cum = self._path_profile(path, E_floor, quad)
         latents_np = np.asarray(latents)
         path_latent, particle_idx = self._path_to_latent(path, latents_np[stops[0]], latents_np[stops[-1]])
 
         combine = max if bottleneck else sum
-        info = dict(nodes=int(N), k=int(k), particle_idx=particle_idx, path_features=path, energy_cum=cum,
-                    energy_floor=E_floor, tau=tau, node_idx=idx, weight=weight, weights=W,
+        info = dict(nodes=int(N), k=int(k), particle_idx=particle_idx, path_features=path, path_features_raw=path_raw,
+                    energy_cum=cum, energy_floor=E_floor, tau=tau, node_idx=idx, weight=weight, weights=W,
                     tree=[(i, j, float(W[i, j])) for i, j in tree], walk=walk, stops=list(stops),
                     stop_pos=stop_pos, tree_weight=float(combine(W[i, j] for i, j in tree)),
                     route_weight=float(combine(W[i, j] for i, j in zip(stops[:-1], stops[1:]))),
