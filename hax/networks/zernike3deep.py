@@ -1242,7 +1242,7 @@ def main():
         # Training loop (Zernike3Deep)
         print(f"{bcolors.OKCYAN}\n###### Training variability... ######")
 
-        i = 0
+        i = resume_epoch
         graph_lambda = 0.0
         print(f"{bcolors.OKCYAN}Deformation prior: strength {args.deformation_strength:g} of the reconstruction gradient, "
               f"set once after the first epoch; the weight in use is reported as graph_lambda{bcolors.ENDC}")
